@@ -23,7 +23,7 @@ Cppcheck、MISRA-C:2012 检查、clang-format 和 Lizard。
 [pipx](https://pipx.pypa.io/stable/how-to/install-pipx.html)，然后执行：
 
 ```sh
-pipx install https://github.com/ruiwarn/OpenEmbeddLint/releases/download/v3.3.0/openembeddlint-3.3.0-py3-none-any.whl
+pipx install https://github.com/ruiwarn/OpenEmbeddLint/releases/download/v3.3.1/openembeddlint-3.3.1-py3-none-any.whl
 pipx ensurepath
 openembeddlint --version
 openembeddlint-tools install

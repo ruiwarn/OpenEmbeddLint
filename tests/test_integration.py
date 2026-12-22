@@ -76,7 +76,8 @@ class StaticIntegrationTests(unittest.TestCase):
         status, document = invoke(self.arguments())
         self.assertEqual(status, 0, document)
         self.assertEqual(document["status"], "PASS")
-        self.assertLessEqual(len(json.dumps(document)), 360)
+        self.assertEqual(document.get("misra"), "partial")
+        self.assertLessEqual(len(json.dumps(document)), 180)
         self.assertNotIn("findings", document)
 
     def test_project_output_is_rejected_before_any_write_in_all_profiles(self):
@@ -471,6 +472,34 @@ class StaticIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 0, document)
         cpp = next(c for c in document["checks"] if c["id"] == "cppcheck")
         self.assertTrue(any(i["rule"] == "constParameterPointer" and i["severity"] == "warning" for i in cpp["issues"]), cpp)
+
+    def test_default_clang_tidy_excludes_alias_leaks(self):
+        tidy = Toolchain(SKILL_DIR).require("clang-tidy")
+        proc = run_process([tidy, f"--config-file={SKILL_DIR / 'defaults' / '.clang-tidy'}", "--list-checks"], cwd=self.root, timeout_s=30, extra_env=Toolchain(SKILL_DIR).environment())
+        self.assertEqual(proc.exit_code, 0, proc.stderr)
+        enabled = {line.strip() for line in proc.stdout.splitlines() if line.strip() and not line.startswith("Enabled checks")}
+        for excluded in (
+            "modernize-macro-to-enum",
+            "cppcoreguidelines-macro-to-enum",
+            "cert-dcl37-c",
+            "cert-dcl51-cpp",
+            "bugprone-reserved-identifier",
+            "readability-redundant-parentheses",
+            "cppcoreguidelines-avoid-magic-numbers",
+        ):
+            self.assertNotIn(excluded, enabled)
+        self.assertIn("readability-magic-numbers", enabled)
+
+    def test_broken_clang_format_config_cannot_be_downgraded(self):
+        (self.root / ".clang-format").write_text("BasedOnStyle: NotARealStyle\n", encoding="utf-8")
+        (self.root / ".c-verify.json").write_text(json.dumps({
+            "schema_version": 2,
+            "severity_overrides": [{"check": "clang-format", "severity": "warning"}],
+        }), encoding="utf-8")
+        status, document = invoke([*self.arguments("good.c"), "--skip-cppcheck", "--skip-clang-tidy", "--skip-cyclomatic", "--detail"])
+        self.assertEqual(status, 2, document)
+        fmt = next(c for c in document["checks"] if c["id"] == "clang-format")
+        self.assertEqual(fmt["status"], "ERROR", fmt)
 
 
 class RuntimeIntegrationTests(unittest.TestCase):

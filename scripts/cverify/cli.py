@@ -178,7 +178,6 @@ def load_config(root: Path, explicit: str | None) -> tuple[dict, list[str]]:
     cyclomatic_global = unset
     explicit_metric_policies = {}
     combined_severity_overrides = list(config.get("severity_overrides", []))
-    severity_overrides_invalid = False
     for path in config_paths:
         try:
             override = json.loads(path.read_text(encoding="utf-8"))
@@ -195,14 +194,12 @@ def load_config(root: Path, explicit: str | None) -> tuple[dict, list[str]]:
                 raise CLIError(f"config error at {path}.cyclomatic.metric_policies: expected object")
             explicit_metric_policies.update(metric_overrides)
         if "severity_overrides" in override:
-            if isinstance(override["severity_overrides"], list):
-                combined_severity_overrides.extend(copy.deepcopy(override["severity_overrides"]))
-            else:
-                severity_overrides_invalid = True
+            if not isinstance(override["severity_overrides"], list):
+                raise CLIError(f"config error at {path}.severity_overrides: expected array")
+            combined_severity_overrides.extend(copy.deepcopy(override["severity_overrides"]))
         config = merge(config, override)
         sources.append(str(path))
-    if not severity_overrides_invalid:
-        config["severity_overrides"] = combined_severity_overrides
+    config["severity_overrides"] = combined_severity_overrides
     if cyclomatic_global is not unset:
         config["cyclomatic"]["metric_policies"] = explicit_metric_policies
     schema = json.loads((SKILL_DIR / "config.schema.json").read_text(encoding="utf-8"))

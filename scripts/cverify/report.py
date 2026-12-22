@@ -74,6 +74,9 @@ _DEFAULT_GATE_REASONS = {
     "worsened": "compared the same function's metric evidence",
     "required": "this check always applies to the current snapshot",
 }
+_MISRA_PARTIAL_GAP = "MISRA-C:2012 addon provides partial automatic checking; whole-program, manual and compliance acceptance remain separate"
+_SEVERITY_RANK = {"error": 0, "warning": 1, "info": 2}
+_STATUS_RANK = {ERROR: 0, FAIL: 1, SKIP: 2, PASS: 3}
 
 
 def _rule_counts(issues: Sequence[dict], top: int = 10) -> dict[str, int]:
@@ -90,6 +93,8 @@ def _compact_issue(issue: dict) -> dict:
         item["file"] = issue["file"]
     if issue.get("line"):
         item["line"] = issue["line"]
+    if issue.get("column"):
+        item["column"] = issue["column"]
     return item
 
 
@@ -123,6 +128,8 @@ def compact_document(document: dict, limit: int = 5) -> dict:
             "gate": compact_gate,
             "findings": findings,
         }
+        if summary.get("warnings"):
+            result["warnings"] = summary["warnings"]
         if omitted_records:
             result["issues_omitted"] = len(omitted_records)
             result["omitted_by_rule"] = _rule_counts([record["issue"] for record in omitted_records])
@@ -130,11 +137,16 @@ def compact_document(document: dict, limit: int = 5) -> dict:
             result["gap_summary"] = gate["gaps"][:3] if cap is not None else gate["gaps"]
             if cap is not None and len(gate["gaps"]) > 3:
                 result["gaps_omitted"] = len(gate["gaps"]) - 3
-        if not (gate["status"] == PASS and gate["complete"] and not actionable and not gate["gaps"]):
+        if not (gate["status"] == PASS and gate["complete"] and not actionable and not gate["gaps"] and not summary.get("warnings")):
             result["report"] = document["report_path"]
         return result
-    if summary["issues"] == 0 and summary["gaps"] == 0 and summary["status"] == PASS and summary["complete"]:
+    raw_gaps = [gap for check in document["checks"] for gap in check["gaps"]]
+    misra_partial = any(gap == _MISRA_PARTIAL_GAP for gap in raw_gaps)
+    gaps = [gap for gap in raw_gaps if gap != _MISRA_PARTIAL_GAP]
+    if summary["issues"] == 0 and not gaps and summary["status"] == PASS and summary["complete"]:
         result = {"schema_version": SCHEMA_VERSION, "status": PASS, "complete": True, "files": summary["files"], "checks": summary["checks"]}
+        if misra_partial:
+            result["misra"] = "partial"
         if summary["skipped"]:
             result["skipped"] = summary["skipped"]
         if summary["suppressed"]:
@@ -149,19 +161,44 @@ def compact_document(document: dict, limit: int = 5) -> dict:
         "issues": summary["issues"],
         "errors": summary["errors"],
     }
-    for key in ("warnings", "gaps", "skipped", "suppressed"):
+    if misra_partial:
+        result["misra"] = "partial"
+    for key in ("warnings", "skipped", "suppressed"):
         if summary[key]:
             result[key] = summary[key]
-    relevant = [check for check in document["checks"] if check["status"] in (FAIL, ERROR) or check["issues"]]
+    if gaps:
+        result["gaps"] = len(gaps)
+    relevant = [
+        (idx, check)
+        for idx, check in enumerate(document["checks"])
+        if check["status"] in (FAIL, ERROR) or check["issues"]
+    ]
+    relevant.sort(key=lambda pair: (_STATUS_RANK.get(pair[1]["status"], 4), pair[0]))
+    selected_by_check: dict[int, list[dict]] = {idx: [] for idx, _ in relevant}
     omitted_list: list[dict] = []
+    remaining = cap
+
+    def _take_issues(predicate) -> None:
+        nonlocal remaining
+        for idx, check in relevant:
+            for issue in check["issues"]:
+                if not predicate(issue):
+                    continue
+                if remaining is None or remaining > 0:
+                    selected_by_check[idx].append(issue)
+                    if remaining is not None:
+                        remaining -= 1
+                else:
+                    omitted_list.append(issue)
+
+    _take_issues(lambda iss: _SEVERITY_RANK.get(iss.get("severity"), 3) == 0)
+    _take_issues(lambda iss: _SEVERITY_RANK.get(iss.get("severity"), 3) != 0)
+
     failures = []
-    for check in relevant:
-        if cap is not None and len(failures) >= cap:
-            omitted_list.extend(check["issues"])
+    for idx, check in relevant:
+        issues = selected_by_check[idx]
+        if not issues and check["status"] not in (FAIL, ERROR):
             continue
-        issues = check["issues"] if cap is None else check["issues"][:cap]
-        if cap is not None:
-            omitted_list.extend(check["issues"][cap:])
         failures.append({
             "id": check["id"],
             "status": check["status"],
@@ -182,19 +219,22 @@ def compact_document(document: dict, limit: int = 5) -> dict:
         result["not_completed"] = incomplete if cap is None else incomplete[:cap]
         if cap is not None and len(incomplete) > cap:
             result["not_completed_omitted"] = len(incomplete) - cap
-    gaps = [gap for check in document["checks"] for gap in check["gaps"]]
     if gaps:
         result["gap_summary"] = gaps if cap is None else gaps[:3]
         if cap is not None and len(gaps) > 3:
             result["gaps_omitted"] = len(gaps) - 3
-    if document.get("report_path") and summary["status"] != PASS:
+    if document.get("report_path") and (summary["status"] != PASS or omitted_list or summary.get("warnings")):
         result["report"] = document["report_path"]
     return result
 
 
 def _text_issue(issue: dict) -> str:
     location = f"{issue.get('file') or '<global>'}:{issue.get('line') or 0}"
-    return f"{location}: {issue['message']} [{issue['rule']}]"
+    if issue.get("column"):
+        location += f":{issue['column']}"
+    severity = issue.get("severity")
+    prefix = f"[{severity}] " if severity else ""
+    return f"{location}: {prefix}{issue['message']} [{issue['rule']}]"
 
 
 def _omitted_line(compact: dict) -> str:
@@ -212,11 +252,15 @@ def render_text(document: dict, detail: bool, limit: int = 5) -> str:
             compact = compact_document(document, limit=limit)
             counts = {k: v for k, v in gate["counts"].items() if v}
             count_text = " ".join(f"{k}={v}" for k, v in counts.items()) or "clean"
+            if compact.get("warnings"):
+                count_text += f" warnings={compact['warnings']}"
             if gate.get("baseline_cached"):
                 count_text += " (cached)"
             gate_lines = [f"Gate {gate['status']} | complete={gate['complete']} | scan={document['summary']['status']} | {count_text}"]
             for record in compact["findings"]:
                 loc = f"{record.get('file') or '<global>'}:{record.get('line') or 0}"
+                if record.get("column"):
+                    loc += f":{record['column']}"
                 line = f"{record['classification']} [{record['check']}/{record['severity']}] {loc} [{record['rule']}] {record['message']}"
                 if record.get("matched_baseline"):
                     mb = record["matched_baseline"]
@@ -250,23 +294,33 @@ def render_text(document: dict, detail: bool, limit: int = 5) -> str:
         return "\n".join(lines)
     compact = compact_document(document, limit=limit)
     summary = document["summary"]
-    if summary["issues"] == 0 and summary["gaps"] == 0 and summary["status"] == PASS and summary["complete"]:
+    if summary["issues"] == 0 and not compact.get("gaps") and summary["status"] == PASS and summary["complete"]:
         parts = ["PASS", f"files={summary['files']} checks={summary['checks']}"]
+        if compact.get("misra"):
+            parts.append(f"misra={compact['misra']}")
         for key in ("skipped", "suppressed"):
             if summary[key]:
                 parts.append(f"{key}={summary[key]}")
         return " | ".join(parts)
     header = [f"files={summary['files']}", f"checks={summary['checks']}", f"issues={summary['issues']}"]
-    for key in ("gaps", "skipped", "suppressed"):
+    if compact.get("misra"):
+        header.append(f"misra={compact['misra']}")
+    if compact.get("gaps"):
+        header.append(f"gaps={compact['gaps']}")
+    for key in ("skipped", "suppressed"):
         if summary[key]:
             header.append(f"{key}={summary[key]}")
     lines = [f"{summary['status']} | complete={str(summary['complete']).lower()} | " + " ".join(header)]
+    shown_check_ids: set[str] = set()
     for finding in compact.get("findings", []):
+        shown_check_ids.add(finding["id"])
         lines.append(f"{finding['id']}: {finding['status']}" + (f" — {finding['reason']}" if finding.get("reason") else ""))
         lines.extend("  " + _text_issue(issue) for issue in finding.get("issues", []))
     if compact.get("issues_omitted"):
         lines.append(_omitted_line(compact))
     for check in compact.get("not_completed", []):
+        if check["id"] in shown_check_ids:
+            continue
         lines.append(f"{check['id']}: {check['status']} — {check['reason']}")
     lines.extend("gap: " + gap for gap in compact.get("gap_summary", []))
     if compact.get("report"):

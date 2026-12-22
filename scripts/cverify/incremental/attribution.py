@@ -246,7 +246,14 @@ def compare_reports(before, after, before_root, after_root, renames=None, gaps=(
             required_failures.append(check["id"])
         elif check["status"] == "FAIL" and not any(i["severity"] == "error" for i in check.get("issues", [])):
             missing.append(check["id"] + ": failed without a structured error diagnostic")
-    new = [record for record in report_issues(after, after_root) if record["issue"]["severity"] == "error" or record["check"] in required_failures]
+    required_with_errors = {
+        check["id"] for check in after["checks"]
+        if check["id"] in required_failures and any(i["severity"] == "error" for i in check.get("issues", []))
+    }
+    new = [
+        record for record in report_issues(after, after_root)
+        if record["issue"]["severity"] == "error" or (record["check"] in required_failures and record["check"] not in required_with_errors)
+    ]
     for current in new:
         matched_baseline = None
         if current["check"] in required_failures:

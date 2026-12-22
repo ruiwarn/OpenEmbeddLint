@@ -1,6 +1,6 @@
 {
   "InheritParentConfig": false,
-  "Checks": "-*,bugprone-*,clang-analyzer-*,readability-*,cert-*,misc-*,performance-*,portability-*,concurrency-*,cppcoreguidelines-*,modernize-*,-readability-redundant-parentheses,-cppcoreguidelines-macro-to-enum,-cppcoreguidelines-avoid-non-const-global-variables,-misc-include-cleaner,-bugprone-easily-swappable-parameters,-bugprone-reserved-identifier,-cppcoreguidelines-avoid-magic-numbers,-modernize-avoid-c-style-cast,-modernize-use-trailing-return-type,-readability-trailing-comma",
+  "Checks": "-*,bugprone-*,clang-analyzer-*,readability-*,cert-*,misc-*,performance-*,portability-*,concurrency-*,cppcoreguidelines-*,modernize-*,-readability-redundant-parentheses,-cppcoreguidelines-macro-to-enum,-modernize-macro-to-enum,-cppcoreguidelines-avoid-non-const-global-variables,-misc-include-cleaner,-bugprone-easily-swappable-parameters,-bugprone-reserved-identifier,-cert-dcl37-c,-cert-dcl51-cpp,-cppcoreguidelines-avoid-magic-numbers,-modernize-avoid-c-style-cast,-modernize-use-trailing-return-type,-readability-trailing-comma",
   "WarningsAsErrors": "*",
   "CheckOptions": {
     "readability-function-cognitive-complexity.Threshold": "25",

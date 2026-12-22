@@ -5,50 +5,37 @@ description: Verify C/C++ changes with a bundled private LLVM/Cppcheck/Lizard to
 
 # OpenEmbeddLint
 
-Run deterministic C/C++ checks through the installed `openembeddlint` CLI and its private toolchain. Never substitute analyzers from `PATH`. Treat passing checks, failed checks, execution errors and missing evidence as distinct outcomes.
-
-Locate the CLI first (`Get-Command openembeddlint` on Windows or `command -v openembeddlint` on POSIX); if stale PATH hides it, invoke the verified absolute CLI and fix user PATH. Invoke `scripts/c_verify.py` directly only for explicitly required source integrations or when CLI installation is blocked (record the reason and use `pyproject.toml` dependencies). Never switch entry points because a scan returned `FAIL`, `ERROR` or `INCOMPLETE`. See `README.md` for installation, supported OS/SDK notes and macOS binary signing; check `tools/manifest.json` for verified runtime status.
+Run deterministic C/C++ checks through the installed `openembeddlint` CLI and its private toolchain. Never substitute analyzers from `PATH`, and never fall back to `scripts/c_verify.py` just because a scan returned `FAIL`, `ERROR` or `INCOMPLETE`.
 
 ## Usage
 
 ```bash
-openembeddlint --project-root /path/to/project [-f file1.c file2.c | -d dir | --git-staged | --git-modified | --git-all]
+openembeddlint --project-root /path/to/project [--git-modified | --git-staged | --git-all | -f file1.c ... | -d dir] --format text
 ```
 
-- **Selectors**: `-f` (repeatable or multi-arg), `-d`, `--git-staged` (checks index against `HEAD`), `--git-modified`, `--git-all`, `--baseline <commit>` (Git incremental comparison against snapshots without touching index/branches/commits; explicit `-f`/`-d` without `--baseline` checks whole files). Use `--allow-empty` only for valid empty pre-commit scopes.
-- **Options**: `--profile quick|full|fuzz` (`quick`: Cppcheck + MISRA-C:2012, unified clang-tidy, clang-format, Lizard metrics, `project_rule`; `full`: + build/test and `llvm-cov`; `fuzz`: only declared fuzz targets), `--compdb <path|dir>`, `--config <path>`, `--jobs N`, `--timeout <s>`, `--no-cache` (bypass `baseline-v1` cache), `--prune-temp`, `--misra-c2012` / `--no-misra-c2012`.
+- **Selectors**: `-f` (repeatable/multi-arg), `-d`, `--git-staged`, `--git-modified`, `--git-all`, `--baseline <commit>` (Git incremental comparison without touching index/branches; `-f`/`-d` without `--baseline` checks whole files). Use `--allow-empty` only for valid empty pre-commit scopes.
+- **Key options**: `--profile quick|full|fuzz`, `--compdb <path|dir>`, `--config <path>`, `--jobs N`, `--timeout <s>`, `--no-cache`, `--prune-temp`, `--no-misra-c2012` (MISRA-C:2012 and Cppcheck warnings-as-errors are enabled by default).
+- **Diagnostics & self-checks**: `--doctor` verifies private binaries; `--self-test` runs framework tests.
 
-## Token-Efficient Output & Artifacts
+## Token-Efficient Output
 
-Default JSON is compact. **Prefer `--format text` in interactive AI sessions to save tokens** (`--format markdown` for humans; `--detail` for full diagnostics, commands, logs and metrics).
+**Always prefer `--format text` in AI sessions.** Default output caps findings globally at 5 (prioritizing `ERROR` and `error` before `warning`), omits zero/empty fields, and prints `omitted_by_rule` plus `detail: <report.json>` when truncated. Use `--actionable` or `--limit N` (`0` for unlimited) only when you need more findings; open `report.json` or logs only for follow-up detail.
 
-Use `--actionable` or `--limit N` (`0` for unlimited) to show actionable findings without dumping unchanged legacy errors. Truncated results include `issues_omitted` and `omitted_by_rule`; clean runs omit zero/empty fields and `report`. Artifacts (`report.json`, logs) always stay outside the source repo (default temp dir auto-prunes stale runs; `--output-dir` inside Git is rejected). Read `report.json` or named logs only when compact output needs follow-up detail.
+## Exit Codes
 
-## Outcomes & Exit Codes
+`0` = `PASS` | `1` = `FAIL` (policy/lint/test violation) | `2` = `ERROR` (tool/config/context error) | `3` = `INCOMPLETE` (required check skipped or attribution incomplete).
 
-| Status | Exit | Meaning |
-|---|---|---|
-| `PASS` | `0` | Check or gate ran and met policy. |
-| `FAIL` | `1` | Policy, lint, complexity, format, test or coverage failure. |
-| `ERROR` | `2` | Tool, config, compilation context, parsing, startup or timeout error. |
-| `INCOMPLETE` | `3` | Required check skipped or incremental attribution/context evidence missing. |
-| `SKIP` | — | Not configured or not applicable (non-blocking unless required). |
+## Hard Rules
 
-Run `--doctor` to verify private executables; missing binaries are always `ERROR`, never a `PATH` fallback. Run `--self-test` for framework regression tests.
+- **Fix blocking errors**: never lower thresholds, downgrade, suppress, or skip blocking checks without explicit user authorization.
+- **No machine-local paths in project configs**: never commit user/machine absolute paths (`C:\Users\...`, `/Users/...`, local SDK/GCC paths, or `misra-c2012-rule-texts.txt`) into `.c-verify.json` or `.clang-tidy`. Always use project-relative POSIX paths and built-in placeholders.
+- **Honest incremental reporting**: unchanged `existing` errors may coexist with `Gate PASS`; never claim the whole file is clean, and never treat static analysis as hardware/business proof.
 
-## Configuration & Rules
+## On-Demand References (load only when needed)
 
-`.clang-tidy` owns clang-tidy rules (`defaults/.clang-tidy` fallback enables 10 generic C/C++ check families with `WarningsAsErrors: "*"` while excluding conflicting/framework-specific noise); `.c-verify.json` (schema v2) owns orchestration, `exclude_directories`, `severity_overrides` (additive cross-engine downgrade/upgrade, last match wins), `suppressions`, commands and Lizard metrics ([references/configuration.md](references/configuration.md), [references/report-contract.md](references/report-contract.md)). Project commands must use absolute executables or `{tool:name}`, `{python}`, `{skill_dir}`, `{project_root}`, `{output_dir}` placeholders (no shell strings).
-
-`static.misra_c2012` and `static.cppcheck_warnings_as_errors` are both enabled by default (`--no-misra-c2012` disables MISRA for one run); 10 noisy/single-TU MISRA Advisory rules (`2.3`, `2.4`, `2.5`, `8.7`, `11.4`, `11.5`, `15.4`, `15.5`, `19.2`, `20.10`) default to `warning` via built-in `severity_overrides` while `8.9` and all Mandatory/Required rules remain blocking `error`. Optional guideline text loads automatically from `~/misra-c2012-rule-texts.txt` or `OPENEMBEDDLINT_MISRA_RULE_TEXTS` (never in project config; detection works without texts).
-
-**Before creating or editing a project's `.c-verify.json` or `.clang-tidy`** (for example when the user asks to downgrade errors to warnings, suppress false positives, or tune thresholds), read [references/configuration.md](references/configuration.md) first and follow these portability rules:
-- Put project-wide adjustments in `<project-root>/.c-verify.json` (prefer `severity_overrides` to downgrade blocking rules to `"warning"`, or scoped `suppressions` with a mandatory `reason` to mute reviewed false positives; never edit the skill's own `defaults/` for a single project).
-- **Never commit machine-local paths** (e.g. `C:\Users\...`, `/Users/...`, personal compiler/SDK install paths, local temp dirs, or `misra-c2012-rule-texts.txt` paths) into `.c-verify.json` or `.clang-tidy`. Always use project-relative POSIX paths (e.g. `build/compile_commands.json`, `code/APP/*`) and built-in placeholders (`{project_root}`, `{output_dir}`, `{tool:name}`, `{python}`, `{skill_dir}`, `{exe_suffix}`).
-- Keep personal/temporary overrides outside the repo via `--config <external-file>`. Persist user corrections only as scoped lint/config/test rules after checking existing coverage.
-
-## Quality & Incremental Review
-
-Read [references/quality-review.md](references/quality-review.md) for semantic maintainability review and report semantic findings separately from tool output. Default blocking Lizard thresholds: CCN 30, NLOC 100, function length 1000, cognitive complexity 25. Blocking (`severity: error`, `FAIL`) violations must be fixed—never lower thresholds, switch to `report_only`, suppress or skip without explicit authorization.
-
-Incremental gates block only on `new`, `worsened` and strict `required` failures. Unchanged `existing` errors may coexist with `gate.status: PASS` (never claim the whole file is clean). Never dismiss an error as legacy without paired baseline/current evidence; tests derived only from code do not prove requirements or hardware behavior.
+| Task | Reference |
+|---|---|
+| Downgrade errors (`severity_overrides`), suppress false positives, or write/edit `.c-verify.json` / `.clang-tidy` | [references/project-config-authoring.md](references/project-config-authoring.md) |
+| Full schema, incremental gate limits, MISRA text discovery, custom clang-tidy queries, ASan/UBSan/coverage/libFuzzer | [references/configuration.md](references/configuration.md) |
+| JSON/text report fields and gate semantics | [references/report-contract.md](references/report-contract.md) |
+| Semantic maintainability code review checklist | [references/quality-review.md](references/quality-review.md) |

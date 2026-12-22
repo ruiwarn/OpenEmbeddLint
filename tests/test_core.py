@@ -9,10 +9,11 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from cverify.checks import append_issue, is_excluded_header_issue, parse_clang_tidy, private_driver_compile_args, run_cppcheck, run_project_command
+from cverify.checks import append_issue, is_excluded_header_issue, parse_clang_tidy, private_driver_compile_args, record_cppcheck_output, record_tidy_output, run_cppcheck, run_project_command
 from cverify.cli import load_config
 from cverify.compilation import compdb_system_includes, compiler_name_arguments, is_gnu_like_compiler, long_path_name, sanitize_dependency_arguments
-from cverify.execution import ERROR, FAIL, PASS, SKIP, CheckResult, Issue, Toolchain, platform_key
+from cverify.execution import ERROR, FAIL, PASS, SKIP, CheckResult, Issue, ProcessResult, Toolchain, platform_key
+from cverify.incremental.attribution import compare_reports
 from cverify.report import compact_document, exit_code, full_document, render_text
 
 
@@ -328,6 +329,86 @@ class SeverityOverrideTests(unittest.TestCase):
             }), encoding="utf-8")
             with self.assertRaisesRegex(Exception, "severity_overrides"):
                 load_config(root, None)
+
+            # Invalid project severity_overrides must fail even when an external --config provides a valid array
+            (root / ".c-verify.json").write_text(json.dumps({"schema_version": 2, "severity_overrides": "bad"}), encoding="utf-8")
+            ext = root / "ext.json"
+            ext.write_text(json.dumps({"schema_version": 2, "severity_overrides": []}), encoding="utf-8")
+            with self.assertRaisesRegex(Exception, "expected array"):
+                load_config(root, str(ext))
+
+    def test_locationless_compiler_error_is_not_masked_by_warnings_as_errors(self):
+        output = (
+            "error: '__missing__.h' file not found [clang-diagnostic-error]\n"
+            "1 warning and 1 error generated.\n"
+            "Error while processing a.c.\n"
+            "a.c:1:29: error: 42 is a magic number [readability-magic-numbers,-warnings-as-errors]\n"
+            "1 warning treated as error\n"
+        )
+        result = CheckResult("clang-tidy", "correctness", PASS)
+        process = ProcessResult(["clang-tidy"], 1, output, "", 0.05)
+        record_tidy_output(
+            result, process, Path.cwd(), [], 10,
+            severity_overrides=[{"check": "readability-magic-numbers", "severity": "warning"}],
+        )
+        self.assertEqual(result.status, ERROR)
+        self.assertTrue(any(i.rule == "clang-diagnostic-error" and i.severity == "error" for i in result.issues))
+
+    def test_cppcheck_empty_or_wrong_root_xml_is_error(self):
+        for xml_text in ("", "<wrong><error id='x'/></wrong>"):
+            with self.subTest(xml_text=xml_text):
+                result = CheckResult("cppcheck", "correctness", PASS)
+                record_cppcheck_output(result, ProcessResult(["cppcheck"], 0, "", xml_text, 0.01), Path.cwd(), Path("a.c"), [])
+                self.assertEqual(result.status, ERROR)
+
+    def test_compact_report_prioritizes_errors_globally_and_compresses_clean_misra(self):
+        checks = []
+        for idx in range(5):
+            issues = [Issue(file="a.c", line=ln, rule=f"warn-{idx}", severity="warning", message="w") for ln in range(1, 6)]
+            issues.append(Issue(file="a.c", line=99, column=4, rule=f"err-{idx}", severity="error", message="e"))
+            checks.append(CheckResult(f"chk-{idx}", "correctness", FAIL, issues=issues))
+        doc = full_document({"profile": "quick", "report_path": "/tmp/r.json"}, checks, [])
+        compact = compact_document(doc, limit=5)
+        shown_issues = [iss for f in compact["findings"] for iss in f.get("issues", [])]
+        self.assertEqual(len(shown_issues), 5)
+        self.assertTrue(all(iss["severity"] == "error" for iss in shown_issues), shown_issues)
+        self.assertEqual(compact["issues_omitted"], 25)
+        self.assertEqual(compact["report"], "/tmp/r.json")
+        text = render_text(doc, False, limit=5)
+        self.assertIn("[error]", text)
+        self.assertIn("a.c:99:4", text)
+
+        # ERROR check reason must not be printed twice in compact text
+        err_doc = full_document({"profile": "quick", "report_path": "/tmp/e.json"}, [CheckResult("clang-tidy", "correctness", ERROR, reason="boom once")], [])
+        err_text = render_text(err_doc, False, limit=5)
+        self.assertEqual(err_text.count("boom once"), 1, err_text)
+
+        # Clean MISRA scan uses short misra=partial marker instead of long gap sentence
+        misra_clean = CheckResult(
+            "cppcheck", "correctness", PASS, files=["a.c"],
+            gaps=["MISRA-C:2012 addon provides partial automatic checking; whole-program, manual and compliance acceptance remain separate"],
+        )
+        clean_doc = full_document({"profile": "quick", "report_path": "/tmp/c.json"}, [misra_clean], [])
+        clean_compact = compact_document(clean_doc)
+        self.assertEqual(clean_compact.get("misra"), "partial")
+        self.assertNotIn("gap_summary", clean_compact)
+        self.assertLessEqual(len(json.dumps(clean_compact)), 140)
+        self.assertIn("misra=partial", render_text(clean_doc, False))
+
+    def test_compare_reports_does_not_count_project_rule_warnings_as_required(self):
+        before = full_document({}, [CheckResult("domain", "project_rules", PASS)], [])
+        after_chk = CheckResult(
+            "domain", "project_rules", FAIL,
+            issues=[
+                Issue(file="a.c", line=1, rule="dom-err", severity="error", message="bad"),
+                Issue(file="a.c", line=2, rule="dom-warn", severity="warning", message="advisory"),
+            ],
+            metrics={"kind": "project_rule"},
+        )
+        after = full_document({}, [after_chk], [])
+        gate = compare_reports(before, after, Path.cwd(), Path.cwd())
+        self.assertEqual(gate["counts"]["required"], 1)
+        self.assertEqual([rec["issue"]["rule"] for rec in gate["issues"]], ["dom-err"])
 
 
 if __name__ == "__main__":

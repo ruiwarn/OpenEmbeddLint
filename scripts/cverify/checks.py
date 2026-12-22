@@ -46,6 +46,9 @@ DIAGNOSTIC = re.compile(
     r"^(?P<file>.*?):(?P<line>\d+):(?P<column>\d+):\s+"
     r"(?P<severity>warning|error|note):\s+(?P<message>.*?)(?:\s+\[(?P<rule>[^\]]+)\])?$"
 )
+LOCATIONLESS_ERROR = re.compile(
+    r"^(?:fatal\s+)?error:\s+(?P<message>.*?)(?:\s+\[(?P<rule>[^\]]+)\])?$"
+)
 SANITIZER_ERROR = re.compile(r"(?:ERROR:\s*(?:Address|Leak|Memory)Sanitizer|runtime error:)")
 
 
@@ -196,7 +199,15 @@ def _parse_clang_tidy_records(output: str, root: Path, dimension: str) -> tuple[
         if not match:
             if re.match(r"^(warning|error):.*\[clang-tidy-config\]$", line):
                 records.append((Issue(rule="clang-tidy-config", message=line, severity="error", dimension="environment"), ["clang-tidy-config"]))
-            if "Error while processing" in line or "error generated" in line:
+                continue
+            locless = LOCATIONLESS_ERROR.match(line)
+            if locless:
+                raw_rules = [part.strip() for part in (locless.group("rule") or "").split(",") if part.strip() and part.strip() != "-warnings-as-errors"]
+                rule = raw_rules[0] if raw_rules else "clang-diagnostic-error"
+                aliases = raw_rules or [rule]
+                records.append((Issue(rule=rule, message=locless.group("message"), severity="error", dimension="environment"), aliases))
+                continue
+            if "Error while processing" in line or "Found compiler error" in line or "error generated" in line:
                 unparsed.append(line)
             continue
         data = match.groupdict()
@@ -294,11 +305,20 @@ def record_cppcheck_output(
     *, exclude_dirs: Sequence[str] = (), selected_rel: set[str] | None = None, line_cache: dict | None = None,
     warnings_as_errors: bool = True, severity_overrides: Sequence[dict] = (),
 ):
+    raw_xml = (process.stderr or "").strip()
+    if not raw_xml:
+        result.status = ERROR
+        result.reason = "cppcheck produced empty XML output"
+        return
     try:
-        document = ET.fromstring(process.stderr or "<errors></errors>")
+        document = ET.fromstring(raw_xml)
     except ET.ParseError as error:
         result.status = ERROR
         result.reason = f"cannot parse cppcheck XML: {error}"
+        return
+    if document.tag != "results":
+        result.status = ERROR
+        result.reason = f"unexpected cppcheck XML root element: <{document.tag}>"
         return
     excluded = 0
     selected = selected_rel or set()
@@ -564,9 +584,10 @@ def record_tidy_output(
         )
     if excluded:
         result.metrics["excluded_header_diagnostics"] = result.metrics.get("excluded_header_diagnostics", 0) + excluded
-    if process.timed_out or process.start_error or (unparsed and not raw_error) or (process.exit_code != 0 and not raw_error):
+    fatal_unparsed = [line for line in unparsed if "Error while processing" in line or "Found compiler error" in line]
+    if process.timed_out or process.start_error or fatal_unparsed or (unparsed and not raw_error) or (process.exit_code != 0 and not raw_error):
         result.status = ERROR
-        result.reason = process.start_error or "; ".join(unparsed) or (f"timeout after {timeout_s}s" if process.timed_out else f"clang-tidy exited {process.exit_code}")
+        result.reason = process.start_error or "; ".join(fatal_unparsed or unparsed) or (f"timeout after {timeout_s}s" if process.timed_out else f"clang-tidy exited {process.exit_code}")
 
 
 def run_clang_tidy(
@@ -827,7 +848,7 @@ def run_clang_format(
         if process.timed_out or process.start_error:
             result.status = ERROR
             result.reason = process.start_error or f"timeout after {timeout_s}s"
-        elif process.exit_code == 1:
+        elif process.exit_code == 1 and "-Wclang-format-violations" in (process.stderr or ""):
             append_issue(
                 result,
                 Issue(file=relative(file, root), rule="clang-format", severity="error", message=process.stderr.strip() or "formatting differs", dimension="style"),
@@ -842,7 +863,11 @@ def run_clang_format(
     if result.status == PASS and any(issue.severity == "error" for issue in result.issues):
         result.status = FAIL
     if missing:
-        result.gaps.append("no .clang-format for: " + ", ".join(missing))
+        if len(missing) > 2:
+            gap_text = f"no .clang-format for {len(missing)} files (e.g. {', '.join(missing[:2])})"
+        else:
+            gap_text = "no .clang-format for: " + ", ".join(missing)
+        result.gaps.append(gap_text)
         if not result.files:
             result.status = ERROR if required else SKIP
             result.reason = result.gaps[-1]
@@ -950,7 +975,7 @@ def run_project_command(
     elif process.exit_code != 0 or SANITIZER_ERROR.search(output):
         result.status = FAIL
         result.reason = f"command exited {process.exit_code}" if process.exit_code else "sanitizer diagnostic with zero exit code"
-        result.issues.append(Issue(rule=kind, message=output[-2000:].strip() or result.reason))
+        result.issues.append(Issue(rule=kind, severity="error", message=output[-2000:].strip() or result.reason))
     return result
 
 
