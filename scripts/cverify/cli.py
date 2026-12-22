@@ -67,7 +67,9 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--header-filter")
     result.add_argument("--severity", choices=("error", "warning", "all"), default="all")
     result.add_argument("--skip-cppcheck", action="store_true")
-    result.add_argument("--misra-c2012", action="store_true", help="enable partial MISRA-C:2012 checking through the bundled Cppcheck addon")
+    misra_group = result.add_mutually_exclusive_group()
+    misra_group.add_argument("--misra-c2012", action="store_true", help="force-enable partial MISRA-C:2012 checking through the bundled Cppcheck addon (enabled by default)")
+    misra_group.add_argument("--no-misra-c2012", action="store_true", help="disable MISRA-C:2012 checking for this run")
     result.add_argument("--skip-clang-tidy", action="store_true")
     result.add_argument("--skip-format", action="store_true")
     result.add_argument("--skip-cyclomatic", action="store_true")
@@ -175,6 +177,8 @@ def load_config(root: Path, explicit: str | None) -> tuple[dict, list[str]]:
     unset = object()
     cyclomatic_global = unset
     explicit_metric_policies = {}
+    combined_severity_overrides = list(config.get("severity_overrides", []))
+    severity_overrides_invalid = False
     for path in config_paths:
         try:
             override = json.loads(path.read_text(encoding="utf-8"))
@@ -190,19 +194,27 @@ def load_config(root: Path, explicit: str | None) -> tuple[dict, list[str]]:
             if not isinstance(metric_overrides, dict):
                 raise CLIError(f"config error at {path}.cyclomatic.metric_policies: expected object")
             explicit_metric_policies.update(metric_overrides)
+        if "severity_overrides" in override:
+            if isinstance(override["severity_overrides"], list):
+                combined_severity_overrides.extend(copy.deepcopy(override["severity_overrides"]))
+            else:
+                severity_overrides_invalid = True
         config = merge(config, override)
         sources.append(str(path))
+    if not severity_overrides_invalid:
+        config["severity_overrides"] = combined_severity_overrides
     if cyclomatic_global is not unset:
         config["cyclomatic"]["metric_policies"] = explicit_metric_policies
     schema = json.loads((SKILL_DIR / "config.schema.json").read_text(encoding="utf-8"))
     validate_schema(config, schema, "config", schema)
-    for index, entry in enumerate(config.get("suppressions", [])):
-        pattern = entry.get("line_pattern")
-        if pattern is not None:
-            try:
-                re.compile(pattern)
-            except re.error as error:
-                raise CLIError(f"config error at suppressions[{index}].line_pattern: {error}") from error
+    for field_name in ("suppressions", "severity_overrides"):
+        for index, entry in enumerate(config.get(field_name, [])):
+            pattern = entry.get("line_pattern")
+            if pattern is not None:
+                try:
+                    re.compile(pattern)
+                except re.error as error:
+                    raise CLIError(f"config error at {field_name}[{index}].line_pattern: {error}") from error
     return config, sources
 
 
@@ -340,6 +352,7 @@ def execute_checks(args: argparse.Namespace, root: Path, toolchain: Toolchain, c
     if driver_cache is None:
         driver_cache = {}
     exclude_dirs = config.get("exclude_directories", [])
+    severity_overrides = config.get("severity_overrides", [])
     if args.profile != "fuzz" and not files:
         checks.append(CheckResult("source-scope", "environment", SKIP, required=False, reason="no selected files exist in this snapshot"))
     if args.profile != "fuzz" and files:
@@ -349,6 +362,7 @@ def execute_checks(args: argparse.Namespace, root: Path, toolchain: Toolchain, c
             checks.append(run_cppcheck(
                 files, root, toolchain, config["static"], args.timeout, logs, True, compdb, config["suppressions"],
                 exclude_directories=exclude_dirs, jobs=jobs, driver_cache=driver_cache,
+                severity_overrides=severity_overrides,
             ))
         tidy_required = args.profile == "full" or compdb is not None or any(clang_tidy_config(file, root, SKILL_DIR).is_relative_to(root) for file in files)
         if args.skip_clang_tidy:
@@ -357,13 +371,23 @@ def execute_checks(args: argparse.Namespace, root: Path, toolchain: Toolchain, c
             checks.append(run_clang_tidy(
                 files, root, toolchain, config["static"], args.timeout, logs, tidy_required, compdb, config["suppressions"], args.checks, args.header_filter,
                 exclude_directories=exclude_dirs, jobs=jobs, driver_cache=driver_cache,
+                severity_overrides=severity_overrides,
             ))
         if config["format"]["enabled"] and not args.skip_format:
-            checks.append(run_clang_format(files, root, toolchain, config["format"], args.timeout, logs, jobs=jobs))
+            checks.append(run_clang_format(
+                files, root, toolchain, config["format"], args.timeout, logs, jobs=jobs,
+                suppressions=config["suppressions"], severity_overrides=severity_overrides,
+            ))
         if config["cyclomatic"]["enabled"] and not args.skip_cyclomatic:
-            checks.append(run_cyclomatic(files, root, toolchain, config["cyclomatic"], args.timeout, logs))
+            checks.append(run_cyclomatic(
+                files, root, toolchain, config["cyclomatic"], args.timeout, logs,
+                suppressions=config["suppressions"], severity_overrides=severity_overrides,
+            ))
     if args.profile != "fuzz":
-        checks.extend(run_project_command(spec, root, output_dir, toolchain, args.timeout, files, config["suppressions"]) for spec in config["commands"] if spec["kind"] == "project_rule")
+        checks.extend(
+            run_project_command(spec, root, output_dir, toolchain, args.timeout, files, config["suppressions"], severity_overrides)
+            for spec in config["commands"] if spec["kind"] == "project_rule"
+        )
     if args.profile == "full":
         commands = [spec for spec in config["commands"] if spec["kind"] != "project_rule"]
         checks.extend(run_project_command(spec, root, output_dir, toolchain, args.timeout) for spec in commands)
@@ -384,10 +408,12 @@ def execute_checks(args: argparse.Namespace, root: Path, toolchain: Toolchain, c
 def project_report(args, root, toolchain, config, files, compdb, output_dir, sources):
     if args.misra_c2012 and args.profile == "fuzz":
         raise CLIError("MISRA-C:2012 is a quick/full check; run fuzz verification separately")
+    if args.misra_c2012 and args.skip_cppcheck:
+        raise CLIError("MISRA-C:2012 requires Cppcheck; remove --skip-cppcheck")
     if args.misra_c2012:
         config = merge(config, {"static": {"misra_c2012": True}})
-    if config["static"].get("misra_c2012") and args.skip_cppcheck:
-        raise CLIError("MISRA-C:2012 requires Cppcheck; remove --skip-cppcheck")
+    elif getattr(args, "no_misra_c2012", False):
+        config = merge(config, {"static": {"misra_c2012": False}})
     checks = execute_checks(args, root, toolchain, config, files, compdb, output_dir)
     requirement_check, requirements = requirement_evidence(config, checks)
     if requirement_check:

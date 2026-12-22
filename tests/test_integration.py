@@ -76,7 +76,7 @@ class StaticIntegrationTests(unittest.TestCase):
         status, document = invoke(self.arguments())
         self.assertEqual(status, 0, document)
         self.assertEqual(document["status"], "PASS")
-        self.assertLessEqual(len(json.dumps(document)), 180)
+        self.assertLessEqual(len(json.dumps(document)), 360)
         self.assertNotIn("findings", document)
 
     def test_project_output_is_rejected_before_any_write_in_all_profiles(self):
@@ -310,8 +310,9 @@ class StaticIntegrationTests(unittest.TestCase):
         self.assertEqual(document["suppressed"], 1)
 
     def test_response_file_target_is_preserved(self):
+        (self.root / "arm.h").write_text("int arm_entry(void);\n", encoding="utf-8")
         source = self.root / "arm-response.c"
-        source.write_text('_Static_assert(sizeof(void *) == 4, "ARM context lost");\nint main(void) { return 0; }\n', encoding="utf-8")
+        source.write_text('#include "arm.h"\n_Static_assert(sizeof(void *) == 4, "ARM context lost");\nint arm_entry(void) { return 0; }\n', encoding="utf-8")
         (self.root / "arm.rsp").write_text("--target=arm-none-eabi -ffreestanding\n", encoding="utf-8")
         arguments = self.arguments("arm-response.c")
         compiler = Toolchain(SKILL_DIR).require("clang")
@@ -365,9 +366,12 @@ class StaticIntegrationTests(unittest.TestCase):
 
     def test_custom_rule_allows_task_delay_and_nonblocking_irq(self):
         self.irq_rule()
-        for body in ("void WorkerTask(void) { vTaskDelay(1U); }", "void UART_IRQHandler(void) { NotifyTaskFromISR(); }"):
+        for decl, body in (
+            ("void WorkerTask(void);", "void WorkerTask(void) { vTaskDelay(1U); }"),
+            ("void UART_IRQHandler(void);", "void UART_IRQHandler(void) { NotifyTaskFromISR(); }"),
+        ):
             with self.subTest(body=body):
-                (self.root / "good.c").write_text("void vTaskDelay(unsigned);\nvoid NotifyTaskFromISR(void);\n" + body + "\n", encoding="utf-8")
+                (self.root / "good.c").write_text("void vTaskDelay(unsigned ticks);\nvoid NotifyTaskFromISR(void);\n" + decl + "\n" + body + "\n", encoding="utf-8")
                 status, document = invoke([*self.arguments(), "--skip-format"])
                 self.assertEqual(status, 0, document)
 
@@ -418,6 +422,55 @@ class StaticIntegrationTests(unittest.TestCase):
         status, document = invoke([*self.arguments("sub/irq.c"), "--skip-format"])
         self.assertEqual(status, 1, document)
         self.assertTrue(any(issue["rule"] == "custom-no-delay-in-irq" for check in document["findings"] for issue in check["issues"]))
+
+    def test_strict_defaults_promote_cppcheck_and_allow_cross_engine_severity_overrides(self):
+        source = self.root / "style_warn.c"
+        source.write_text(
+            "static int helper(int *ptr) {\n"
+            "    int local_val = 42;\n"
+            "    return (*ptr) + local_val;\n"
+            "}\n"
+            "int main(void) {\n"
+            "    int input_val = 0;\n"
+            "    return helper(&input_val);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # Default strict config blocks on both Cppcheck constParameterPointer and clang-tidy readability-magic-numbers
+        status, document = invoke([*self.arguments("style_warn.c"), "--skip-format", "--detail"])
+        self.assertEqual(status, 1, document)
+        cpp = next(c for c in document["checks"] if c["id"] == "cppcheck")
+        tidy = next(c for c in document["checks"] if c["id"] == "clang-tidy")
+        self.assertEqual(cpp["status"], "FAIL", cpp)
+        self.assertEqual(tidy["status"], "FAIL", tidy)
+        self.assertTrue(any(i["rule"] == "constParameterPointer" and i["severity"] == "error" for i in cpp["issues"]), cpp)
+        self.assertTrue(any(i["rule"] == "readability-magic-numbers" and i["severity"] == "error" for i in tidy["issues"]), tidy)
+
+        # Downgrade both via unified severity_overrides (plus clang-format & cyclomatic) -> PASS with warnings retained
+        (self.root / ".c-verify.json").write_text(json.dumps({
+            "schema_version": 2,
+            "cyclomatic": {"ccn_threshold": 1},
+            "severity_overrides": [
+                {"check": "constParameterPointer", "severity": "warning"},
+                {"check": "readability-*", "severity": "warning"},
+                {"check": "clang-format", "severity": "warning"},
+                {"check": "cyclomatic-complexity", "severity": "warning"},
+            ],
+        }), encoding="utf-8")
+        status, document = invoke([*self.arguments("style_warn.c"), "--detail"])
+        self.assertEqual(status, 0, document)
+        self.assertGreaterEqual(document["summary"]["warnings"], 2)
+        self.assertEqual(document["summary"]["errors"], 0)
+
+        # Opt-out of cppcheck_warnings_as_errors also keeps Cppcheck style findings as warning
+        (self.root / ".c-verify.json").write_text(json.dumps({
+            "schema_version": 2,
+            "static": {"cppcheck_warnings_as_errors": False},
+        }), encoding="utf-8")
+        status, document = invoke([*self.arguments("style_warn.c"), "--skip-clang-tidy", "--skip-format", "--detail"])
+        self.assertEqual(status, 0, document)
+        cpp = next(c for c in document["checks"] if c["id"] == "cppcheck")
+        self.assertTrue(any(i["rule"] == "constParameterPointer" and i["severity"] == "warning" for i in cpp["issues"]), cpp)
 
 
 class RuntimeIntegrationTests(unittest.TestCase):

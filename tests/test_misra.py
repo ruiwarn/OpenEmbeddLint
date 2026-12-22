@@ -62,10 +62,55 @@ class MisraTests(unittest.TestCase):
         self.assertIsNone(check["metrics"]["misra_c2012"]["rule_texts"])
         self.assertFalse(list(self.root.rglob("*.dump")))
 
-    def test_default_does_not_enable_misra(self):
+    def test_default_enables_misra(self):
+        code, document = self.scan()
+        self.assertEqual(code, 1, document)
+        self.assertTrue(any(issue["rule"] == "misra-c2012-15.1" and issue["severity"] == "error" for check in document["checks"] for issue in check["issues"]), document)
+
+    def test_can_disable_misra_via_cli_or_config(self):
+        code, document = self.scan("--no-misra-c2012")
+        self.assertEqual(code, 0, document)
+        self.assertFalse(any(issue["rule"].startswith("misra-") for check in document["checks"] for issue in check["issues"]))
+        self.config["static"] = {"misra_c2012": False}
+        self.save_config()
         code, document = self.scan()
         self.assertEqual(code, 0, document)
         self.assertFalse(any(issue["rule"].startswith("misra-") for check in document["checks"] for issue in check["issues"]))
+
+    def test_default_misra_overrides_downgrade_advisory_set_but_keep_8_9_blocking(self):
+        (self.root / "a.c").write_text(
+            "static int only_in_main = 0;\n"
+            "int main(void)\n"
+            "{\n"
+            "    if (only_in_main != 0) {\n"
+            "        return 1;\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        code, document = self.scan()
+        self.assertEqual(code, 1, document)
+        issues = [issue for check in document["checks"] for issue in check["issues"]]
+        self.assertTrue(any(i["rule"] == "misra-c2012-8.9" and i["severity"] == "error" for i in issues), issues)
+        self.assertTrue(any(i["rule"] == "misra-c2012-15.5" and i["severity"] == "warning" for i in issues), issues)
+
+        self.config["severity_overrides"] = [
+            {"check": "misra-c2012-8.9", "severity": "warning"},
+            {"check": "misra-c2012-15.5", "severity": "error"},
+        ]
+        self.save_config()
+        code, document = self.scan()
+        self.assertEqual(code, 1, document)
+        issues = [issue for check in document["checks"] for issue in check["issues"]]
+        self.assertTrue(any(i["rule"] == "misra-c2012-8.9" and i["severity"] == "warning" for i in issues), issues)
+        self.assertTrue(any(i["rule"] == "misra-c2012-15.5" and i["severity"] == "error" for i in issues), issues)
+
+    def test_default_misra_allows_skip_cppcheck(self):
+        code, document = self.scan("--skip-cppcheck")
+        self.assertEqual(code, 0, document)
+        cpp = next(check for check in document["checks"] if check["id"] == "cppcheck")
+        self.assertEqual(cpp["status"], "SKIP")
 
     def test_project_configuration_can_enable_misra(self):
         self.config["static"] = {"misra_c2012": True}

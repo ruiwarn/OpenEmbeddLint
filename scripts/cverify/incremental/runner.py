@@ -170,6 +170,7 @@ def _baseline_cache_key(args, toolchain, identity, side_names, before, after, da
         for k, v in digest.items()
         if resolved_compdb is None or str(Path(k).resolve()) != resolved_compdb
     )
+    misra_active = not args.skip_cppcheck and not getattr(args, "no_misra_c2012", False) and (args.misra_c2012 or config["static"].get("misra_c2012"))
     payload = {
         "version": __version__,
         "platform": toolchain.platform,
@@ -180,12 +181,13 @@ def _baseline_cache_key(args, toolchain, identity, side_names, before, after, da
         "compdb": entries,
         "config": _normalize_text(json.dumps(config, sort_keys=True), before, after),
         "external": ext_digests,
-        "misra_texts": file_digest(misra_rule_texts()) if (args.misra_c2012 or config["static"].get("misra_c2012")) else None,
+        "misra_texts": file_digest(misra_rule_texts()) if misra_active else None,
         "flags": {
             "checks": args.checks, "header_filter": args.header_filter, "severity": args.severity,
             "skip_cppcheck": args.skip_cppcheck, "skip_clang_tidy": args.skip_clang_tidy,
             "skip_format": args.skip_format, "skip_cyclomatic": args.skip_cyclomatic,
             "misra_c2012": bool(args.misra_c2012),
+            "no_misra_c2012": bool(getattr(args, "no_misra_c2012", False)),
         },
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
@@ -212,7 +214,7 @@ def run_incremental(args, root, toolchain, output, load_config, scan):
     with tempfile.TemporaryDirectory(prefix="snapshots-", dir=output) as temporary:
         before, after, names, renames, identity, config, sources, gaps, advisory = snapshot_scope(args, root, Path(temporary), load_config)
         databases, configs, digest = prepare_context(args, root, before, after, config, output, renames)
-        if args.misra_c2012 or config["static"].get("misra_c2012"):
+        if not args.skip_cppcheck and not getattr(args, "no_misra_c2012", False) and (args.misra_c2012 or config["static"].get("misra_c2012")):
             digest.update(input_digest([misra_rule_texts()]))
         digest.update(input_digest(Path(source) for source in sources))
         gaps.extend(expand_headers(names, root, before, after, databases, configs, toolchain, output, args.timeout, digest, jobs=jobs, driver_cache=driver_cache))

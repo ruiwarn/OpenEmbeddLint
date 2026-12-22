@@ -89,42 +89,67 @@ def _source_line(root: Path | None, file_path: str | None, line_no: int | None, 
     return lines[line_no - 1] if lines is not None and line_no <= len(lines) else None
 
 
+def _entry_matches(
+    entry: dict,
+    issue: Issue,
+    root: Path | None,
+    cache: dict[str, list[str] | None],
+    rule_aliases: Sequence[str] = (),
+) -> bool:
+    rule = entry.get("check", "")
+    if not rule:
+        return False
+    names = (issue.rule, *rule_aliases) if rule_aliases else (issue.rule,)
+    if not any(fnmatch.fnmatchcase(name, rule) for name in names):
+        return False
+    path = entry.get("path")
+    if path and (not issue.file or not fnmatch.fnmatchcase(issue.file.replace("\\", "/"), path.replace("\\", "/"))):
+        return False
+    message = entry.get("message")
+    if message and message not in issue.message:
+        return False
+    symbol = entry.get("symbol")
+    line_pattern = entry.get("line_pattern")
+    if line_pattern or symbol:
+        src_line = _source_line(root, issue.file, issue.line, cache)
+        if line_pattern and (src_line is None or re.search(line_pattern, src_line) is None):
+            return False
+        if symbol:
+            sym_re = rf"(?<!\w){re.escape(symbol)}(?!\w)"
+            if not ((src_line and re.search(sym_re, src_line)) or re.search(sym_re, issue.message)):
+                return False
+    return True
+
+
 def append_issue(
     result: CheckResult,
     issue: Issue,
     suppressions: Sequence[dict],
     root: Path | None = None,
     line_cache: dict[str, list[str] | None] | None = None,
+    *,
+    severity_overrides: Sequence[dict] = (),
+    rule_aliases: Sequence[str] = (),
 ) -> None:
-    """Suppress only an exact rule/path/message/symbol/line scope and retain an audit record."""
+    """Apply exact-scope suppressions and last-match-wins severity overrides."""
     cache = {} if line_cache is None else line_cache
     for suppression in suppressions:
-        rule = suppression.get("check", "")
-        path = suppression.get("path")
-        message = suppression.get("message")
-        symbol = suppression.get("symbol")
-        line_pattern = suppression.get("line_pattern")
         reason = suppression.get("reason", "")
-        if not rule or not reason or not fnmatch.fnmatchcase(issue.rule, rule):
+        if not reason or not _entry_matches(suppression, issue, root, cache, rule_aliases):
             continue
-        if path and (not issue.file or not fnmatch.fnmatchcase(issue.file.replace("\\", "/"), path.replace("\\", "/"))):
-            continue
-        if message and message not in issue.message:
-            continue
-        if line_pattern or symbol:
-            src_line = _source_line(root, issue.file, issue.line, cache)
-            if line_pattern and (src_line is None or re.search(line_pattern, src_line) is None):
-                continue
-            if symbol:
-                sym_re = rf"(?<!\w){re.escape(symbol)}(?!\w)"
-                if not ((src_line and re.search(sym_re, src_line)) or re.search(sym_re, issue.message)):
-                    continue
         result.metrics.setdefault("suppressed", []).append({
             "issue": issue.__dict__.copy(),
             "reason": reason,
             "needs_manual_confirmation": suppression.get("needs_manual_confirmation", False),
         })
         return
+    if severity_overrides and not is_context_error(issue):
+        effective = issue.severity
+        for override in severity_overrides:
+            target_severity = override.get("severity")
+            if target_severity in ("error", "warning", "info") and _entry_matches(override, issue, root, cache, rule_aliases):
+                effective = target_severity
+        issue.severity = effective
     result.issues.append(issue)
 
 
@@ -163,23 +188,25 @@ def is_excluded_header_issue(issue: Issue, root: Path, exclude_dirs: Sequence[st
     return any(rel == pattern or rel.startswith(pattern + "/") for pattern in exclude_dirs)
 
 
-def parse_clang_tidy(output: str, root: Path, dimension: str) -> tuple[list[Issue], list[str]]:
-    issues: list[Issue] = []
+def _parse_clang_tidy_records(output: str, root: Path, dimension: str) -> tuple[list[tuple[Issue, list[str]]], list[str]]:
+    records: list[tuple[Issue, list[str]]] = []
     unparsed: list[str] = []
     for line in output.splitlines():
         match = DIAGNOSTIC.match(line)
         if not match:
             if re.match(r"^(warning|error):.*\[clang-tidy-config\]$", line):
-                issues.append(Issue(rule="clang-tidy-config", message=line, severity="error", dimension="environment"))
+                records.append((Issue(rule="clang-tidy-config", message=line, severity="error", dimension="environment"), ["clang-tidy-config"]))
             if "Error while processing" in line or "error generated" in line:
                 unparsed.append(line)
             continue
         data = match.groupdict()
         if data["severity"] == "note":
-            if issues:
-                issues[-1].notes.append({"file": relative(data["file"], root), "line": int(data["line"]), "column": int(data["column"]), "message": data["message"]})
+            if records:
+                records[-1][0].notes.append({"file": relative(data["file"], root), "line": int(data["line"]), "column": int(data["column"]), "message": data["message"]})
             continue
-        rule = (data["rule"] or "clang-diagnostic").split(",")[0]
+        raw_rules = [part.strip() for part in (data["rule"] or "").split(",") if part.strip() and part.strip() != "-warnings-as-errors"]
+        rule = raw_rules[0] if raw_rules else "clang-diagnostic"
+        aliases = raw_rules or [rule]
         issue_dimension = dimension
         if rule == "clang-tidy-config":
             data["severity"] = "error"
@@ -188,7 +215,7 @@ def parse_clang_tidy(output: str, root: Path, dimension: str) -> tuple[list[Issu
             issue_dimension = "project_rules"
         elif rule.startswith("readability-") or rule == "bugprone-branch-clone":
             issue_dimension = "readability"
-        issues.append(
+        records.append((
             Issue(
                 file=relative(data["file"], root),
                 line=int(data["line"]),
@@ -197,9 +224,15 @@ def parse_clang_tidy(output: str, root: Path, dimension: str) -> tuple[list[Issu
                 message=data["message"],
                 rule=rule,
                 dimension=issue_dimension,
-            )
-        )
-    return issues, unparsed
+            ),
+            aliases,
+        ))
+    return records, unparsed
+
+
+def parse_clang_tidy(output: str, root: Path, dimension: str) -> tuple[list[Issue], list[str]]:
+    records, unparsed = _parse_clang_tidy_records(output, root, dimension)
+    return [issue for issue, _ in records], unparsed
 
 
 def _run_logs(result: ProcessResult, root: Path) -> dict:
@@ -259,6 +292,7 @@ def _write_cppcheck_suppressions(
 def record_cppcheck_output(
     result, process, root, file, suppressions,
     *, exclude_dirs: Sequence[str] = (), selected_rel: set[str] | None = None, line_cache: dict | None = None,
+    warnings_as_errors: bool = True, severity_overrides: Sequence[dict] = (),
 ):
     try:
         document = ET.fromstring(process.stderr or "<errors></errors>")
@@ -273,11 +307,17 @@ def record_cppcheck_output(
         severity = item.get("severity", "warning")
         locations = list(item.iter("location"))
         location = locations[0] if locations else None
+        if severity == "information":
+            mapped_severity = "info"
+        elif severity == "error" or warnings_as_errors:
+            mapped_severity = "error"
+        else:
+            mapped_severity = "warning"
         issue = Issue(
             file=relative(location.get("file", str(file)), root) if location is not None else relative(file, root),
             line=int(location.get("line", "0")) if location is not None else None,
             column=int(location.get("column", "0")) if location is not None else None,
-            severity="error" if severity == "error" else "warning" if severity != "information" else "info",
+            severity=mapped_severity,
             message=item.get("msg", ""),
             rule=rule,
         )
@@ -287,7 +327,7 @@ def record_cppcheck_output(
         elif is_excluded_header_issue(issue, root, exclude_dirs, selected):
             excluded += 1
             continue
-        append_issue(result, issue, suppressions, root=root, line_cache=line_cache)
+        append_issue(result, issue, suppressions, root=root, line_cache=line_cache, severity_overrides=severity_overrides)
     if excluded:
         result.metrics["excluded_header_diagnostics"] = result.metrics.get("excluded_header_diagnostics", 0) + excluded
     if process.exit_code != 0:
@@ -346,6 +386,7 @@ def run_cppcheck(
     files: Sequence[Path], root: Path, toolchain: Toolchain, config: dict, timeout_s: float, logs: Path, required: bool,
     compdb: Path | None = None, suppressions: Sequence[dict] = (),
     exclude_directories: Sequence[str] = (), jobs: int = 1, driver_cache: dict | None = None,
+    severity_overrides: Sequence[dict] = (),
 ) -> CheckResult:
     original_compdb = compdb
     try:
@@ -455,6 +496,7 @@ def run_cppcheck(
     else:
         completed = [_run_case(item) for item in tasks]
 
+    warnings_as_errors = bool(config.get("cppcheck_warnings_as_errors", True))
     line_cache: dict[str, list[str] | None] = {}
     for _, file, process in completed:
         result.metrics.setdefault("runs", []).append(_run_logs(process, root))
@@ -467,6 +509,7 @@ def run_cppcheck(
         record_cppcheck_output(
             result, process, root, file, suppressions,
             exclude_dirs=exclude_dirs, selected_rel=selected_rel, line_cache=line_cache,
+            warnings_as_errors=warnings_as_errors, severity_overrides=severity_overrides,
         )
     if result.status == PASS and any(issue.severity == "error" for issue in result.issues):
         result.status = FAIL
@@ -500,21 +543,25 @@ def clang_tidy_config(file: Path, root: Path, skill_dir: Path) -> Path:
 def record_tidy_output(
     result: CheckResult, process: ProcessResult, root: Path, suppressions: Sequence[dict], timeout_s: float,
     *, exclude_dirs: Sequence[str] = (), selected_rel: set[str] | None = None, line_cache: dict | None = None,
+    severity_overrides: Sequence[dict] = (),
 ) -> None:
     output = process.stdout + "\n" + process.stderr
-    issues, unparsed = parse_clang_tidy(output, root, "correctness")
-    raw_error = any(issue.severity == "error" for issue in issues)
-    context_errors = [issue for issue in issues if is_context_error(issue)]
+    records, unparsed = _parse_clang_tidy_records(output, root, "correctness")
+    raw_error = any(issue.severity == "error" for issue, _ in records)
+    context_errors = [issue for issue, _ in records if is_context_error(issue)]
     if context_errors:
         result.status = ERROR
         result.reason = "compilation context is incomplete: " + context_errors[0].message
     excluded = 0
     selected = selected_rel or set()
-    for issue in issues:
+    for issue, aliases in records:
         if not is_context_error(issue) and is_excluded_header_issue(issue, root, exclude_dirs, selected):
             excluded += 1
             continue
-        append_issue(result, issue, suppressions, root=root, line_cache=line_cache)
+        append_issue(
+            result, issue, suppressions, root=root, line_cache=line_cache,
+            severity_overrides=severity_overrides, rule_aliases=aliases,
+        )
     if excluded:
         result.metrics["excluded_header_diagnostics"] = result.metrics.get("excluded_header_diagnostics", 0) + excluded
     if process.timed_out or process.start_error or (unparsed and not raw_error) or (process.exit_code != 0 and not raw_error):
@@ -537,6 +584,7 @@ def run_clang_tidy(
     exclude_directories: Sequence[str] = (),
     jobs: int = 1,
     driver_cache: dict | None = None,
+    severity_overrides: Sequence[dict] = (),
 ) -> CheckResult:
     check_id = "clang-tidy"
     try:
@@ -628,6 +676,7 @@ def run_clang_tidy(
         record_tidy_output(
             result, process, root, suppressions, timeout_s,
             exclude_dirs=exclude_dirs, selected_rel=selected_rel, line_cache=line_cache,
+            severity_overrides=severity_overrides,
         )
     if result.status != ERROR and any(issue.severity == "error" for issue in result.issues):
         result.status = FAIL
@@ -636,7 +685,8 @@ def run_clang_tidy(
 
 
 def run_cyclomatic(
-    files: Sequence[Path], root: Path, toolchain: Toolchain, config: dict, timeout_s: float, logs: Path
+    files: Sequence[Path], root: Path, toolchain: Toolchain, config: dict, timeout_s: float, logs: Path,
+    suppressions: Sequence[dict] = (), severity_overrides: Sequence[dict] = (),
 ) -> CheckResult:
     """Report McCabe CCN separately from clang-tidy's cognitive complexity."""
     required = config.get("required", False)
@@ -665,6 +715,7 @@ def run_cyclomatic(
         result.status = ERROR
         result.reason = process.start_error or (f"timeout after {timeout_s}s" if process.timed_out else process.stderr[-1000:] or f"lizard exited {process.exit_code}")
         return result
+    raw_issues: list[Issue] = []
     try:
         threshold = int(config.get("ccn_threshold", 30))
         nloc_threshold = int(config.get("nloc_threshold", 100))
@@ -680,19 +731,19 @@ def run_cyclomatic(
             }
             result.metrics["functions"].append(function)
             if function["ccn"] > threshold:
-                result.issues.append(Issue(
+                raw_issues.append(Issue(
                     file=function["file"], line=function["line"], rule="cyclomatic-complexity",
                     message=f"function '{function['function']}' has McCabe CCN {function['ccn']} (threshold {threshold})",
                     severity="warning", dimension="readability",
                 ))
             if function["nloc"] > nloc_threshold:
-                result.issues.append(Issue(
+                raw_issues.append(Issue(
                     file=function["file"], line=function["line"], rule="function-nloc",
                     message=f"function '{function['function']}' has NLOC {function['nloc']} (threshold {nloc_threshold})",
                     severity="warning", dimension="readability",
                 ))
             if function["length"] > length_threshold:
-                result.issues.append(Issue(
+                raw_issues.append(Issue(
                     file=function["file"], line=function["line"], rule="function-length",
                     message=f"function '{function['function']}' has total length {function['length']} lines (threshold {length_threshold})",
                     severity="warning", dimension="readability",
@@ -702,10 +753,12 @@ def run_cyclomatic(
         result.reason = f"cannot parse Lizard CSV: {error}"
         return result
     metric_for_rule = {"cyclomatic-complexity": "ccn", "function-nloc": "nloc", "function-length": "length"}
-    for issue in result.issues:
+    line_cache: dict[str, list[str] | None] = {}
+    for issue in raw_issues:
         if metric_policies.get(metric_for_rule[issue.rule], policy) == "blocking":
             issue.severity = "error"
-    if any(metric_policies.get(metric_for_rule[issue.rule], policy) == "blocking" for issue in result.issues):
+        append_issue(result, issue, suppressions, root=root, line_cache=line_cache, severity_overrides=severity_overrides)
+    if any(issue.severity == "error" for issue in result.issues):
         result.status = FAIL
     result.metrics["metric_policies"] = {metric: metric_policies.get(metric, policy) for metric in ("ccn", "nloc", "length")}
     return result
@@ -730,6 +783,7 @@ def _format_config(file: Path, root: Path, explicit: str | None) -> Path | None:
 
 def run_clang_format(
     files: Sequence[Path], root: Path, toolchain: Toolchain, config: dict, timeout_s: float, logs: Path, jobs: int = 1,
+    suppressions: Sequence[dict] = (), severity_overrides: Sequence[dict] = (),
 ) -> CheckResult:
     required = config.get("required", False)
     try:
@@ -765,6 +819,7 @@ def run_clang_format(
     else:
         completed = [_run_fmt(item) for item in tasks]
 
+    line_cache: dict[str, list[str] | None] = {}
     for _, file, process in completed:
         result.metrics.setdefault("runs", []).append(_run_logs(process, root))
         result.duration_s += process.duration_s
@@ -773,11 +828,19 @@ def run_clang_format(
             result.status = ERROR
             result.reason = process.start_error or f"timeout after {timeout_s}s"
         elif process.exit_code == 1:
-            result.status = FAIL
-            result.issues.append(Issue(file=relative(file, root), rule="clang-format", message=process.stderr.strip() or "formatting differs"))
+            append_issue(
+                result,
+                Issue(file=relative(file, root), rule="clang-format", severity="error", message=process.stderr.strip() or "formatting differs", dimension="style"),
+                suppressions,
+                root=root,
+                line_cache=line_cache,
+                severity_overrides=severity_overrides,
+            )
         elif process.exit_code != 0:
             result.status = ERROR
             result.reason = process.stderr.strip() or f"clang-format exited {process.exit_code}"
+    if result.status == PASS and any(issue.severity == "error" for issue in result.issues):
+        result.status = FAIL
     if missing:
         result.gaps.append("no .clang-format for: " + ", ".join(missing))
         if not result.files:
@@ -819,7 +882,10 @@ def parse_project_diagnostics(output: str, root: Path) -> list[Issue]:
     return issues
 
 
-def record_project_rule_output(result: CheckResult, process: ProcessResult, root: Path, suppressions: Sequence[dict]) -> None:
+def record_project_rule_output(
+    result: CheckResult, process: ProcessResult, root: Path, suppressions: Sequence[dict],
+    severity_overrides: Sequence[dict] = (),
+) -> None:
     if process.exit_code not in (0, 1) or SANITIZER_ERROR.search(process.stdout + "\n" + process.stderr):
         result.status = ERROR
         result.reason = f"project rule checker failed (exit {process.exit_code}); see log"
@@ -830,7 +896,7 @@ def record_project_rule_output(result: CheckResult, process: ProcessResult, root
             raise ValueError("project rule exit 1 requires an error diagnostic")
         line_cache: dict[str, list[str] | None] = {}
         for issue in issues:
-            append_issue(result, issue, suppressions, root=root, line_cache=line_cache)
+            append_issue(result, issue, suppressions, root=root, line_cache=line_cache, severity_overrides=severity_overrides)
         if any(issue.severity == "error" for issue in result.issues):
             result.status = FAIL
     except (TypeError, ValueError) as error:
@@ -841,6 +907,7 @@ def record_project_rule_output(result: CheckResult, process: ProcessResult, root
 def run_project_command(
     spec: dict, root: Path, output_dir: Path, toolchain: Toolchain, default_timeout: float,
     files: Sequence[Path] = (), suppressions: Sequence[dict] = (),
+    severity_overrides: Sequence[dict] = (),
 ) -> CheckResult:
     check_id = spec.get("id", "command")
     kind = spec.get("kind", "test")
@@ -879,7 +946,7 @@ def run_project_command(
         result.status = ERROR
         result.reason = process.start_error or f"timeout after {timeout_s}s"
     elif kind == "project_rule":
-        record_project_rule_output(result, process, root, suppressions)
+        record_project_rule_output(result, process, root, suppressions, severity_overrides)
     elif process.exit_code != 0 or SANITIZER_ERROR.search(output):
         result.status = FAIL
         result.reason = f"command exited {process.exit_code}" if process.exit_code else "sanitizer diagnostic with zero exit code"

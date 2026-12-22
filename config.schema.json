@@ -12,6 +12,7 @@
       "additionalProperties": false,
       "properties": {
         "cppcheck_enable": {"type": "string"},
+        "cppcheck_warnings_as_errors": {"type": "boolean"},
         "cppcheck_defines": {"type": "array", "items": {"type": "string"}},
         "cppcheck_includes": {"type": "array", "items": {"type": "string"}},
         "misra_c2012": {"type": "boolean"},
@@ -53,6 +54,23 @@
       }
     },
     "commands": {"$ref": "#/definitions/commands"},
+    "severity_overrides": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["check", "severity"],
+        "properties": {
+          "check": {"type": "string", "minLength": 1},
+          "severity": {"enum": ["error", "warning", "info"]},
+          "path": {"type": "string"},
+          "message": {"type": "string"},
+          "symbol": {"type": "string", "minLength": 1},
+          "line_pattern": {"type": "string", "minLength": 1},
+          "reason": {"type": "string", "minLength": 1}
+        }
+      }
+    },
     "suppressions": {
       "type": "array",
       "items": {

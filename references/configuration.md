@@ -6,7 +6,7 @@
 
 The flow configuration uses `schema_version: 2`; reports independently retain schema version 1. Version 1 flow files and removed `readability`, `static.clang_tidy_checks`, `static.header_filter` and `static.ignore_checks` fields are rejected. There is no compatibility adapter or automatic migration. The removed `--skip-readability` and `--ignore` switches are not accepted.
 
-Create `.c-verify.json` only when defaults are insufficient. Dictionaries merge by key; arrays replace. Load order is skill defaults, project `.c-verify.json`, explicit `--config`, then command-line arguments. Invalid nested types, unknown fields and invalid commands return structured `ERROR`.
+Create `.c-verify.json` only when defaults are insufficient. Dictionaries merge by key; arrays replace, except `severity_overrides` which appends in load order (last match wins). Load order is skill defaults, project `.c-verify.json`, explicit `--config`, then command-line arguments. Invalid nested types, unknown fields and invalid commands return structured `ERROR`.
 
 Keep genuine project policy in the existing flow file. Select a temporary or target-specific compilation database with `--compdb <path>` rather than copying the flow configuration. Runner-managed reports, logs, snapshots and derived databases belong in a unique external run directory. All project profiles reject an output parent inside the project repository before creating any directory, including symlink/junction aliases and sibling paths inside the repository of a selected subproject. The default uses the system temporary directory; if that location is project-local, choose an external `--output-dir`. Project-declared build/test commands remain responsible for their own configured outputs.
 
@@ -18,11 +18,33 @@ Keep genuine project policy in the existing flow file. Select a temporary or tar
 }
 ```
 
+## Authoring portable project configs (AI & team guide)
+
+When a user asks to downgrade specific errors to warnings, mute reviewed false positives, or tune project thresholds, create or update `<project-root>/.c-verify.json` (never modify the global skill's `defaults/`). Only create `<project-root>/.clang-tidy` when you need custom clang-tidy `CheckOptions`, `CustomChecks`, or a custom `Checks` list (remember: a project `.clang-tidy` replaces `defaults/.clang-tidy`, whereas `.c-verify.json` merges on top of `defaults/config.json`).
+
+1. **Downgrade an error to a warning (recommended first step)** — add an entry to `severity_overrides` in `<project-root>/.c-verify.json` (works uniformly for clang-tidy, Cppcheck, MISRA-C:2012, Lizard, clang-format and `project_rule`, and appends to built-in defaults so existing defaults stay intact):
+   ```json
+   {
+     "schema_version": 2,
+     "severity_overrides": [
+       {"check": "readability-magic-numbers", "severity": "warning", "path": "code/APP/*"},
+       {"check": "misra-c2012-12.1", "severity": "warning", "reason": "Advisory during migration"}
+     ]
+   }
+   ```
+2. **Suppress a reviewed false positive** — add a narrowly scoped entry to `suppressions` with a mandatory `reason` (prefer scoping with `path` plus `symbol` / `line_pattern` / `message` rather than blanket global suppression).
+3. **Strict portability rules (required for Git-tracked configs)**:
+   - **Never write machine-local or user-specific absolute paths** into `.c-verify.json` or `.clang-tidy` (no `C:\Users\...`, `/Users/...`, `/home/...`, local GCC/SDK install roots, local temp folders, or `misra-c2012-rule-texts.txt` paths).
+   - **Always use project-relative POSIX forward-slash paths** for `compile_commands`, `exclude_directories`, `cppcheck_includes`, `path` globs, and `format.config` (e.g. `build/compile_commands.json`, `drivers/`, `code/APP/*.c`).
+   - **Use built-in placeholders in `commands`/`coverage`/`fuzz`**: `{project_root}`, `{output_dir}`, `{tool:name}`, `{python}`, `{skill_dir}`, `{platform}`, `{exe_suffix}`.
+   - **Rely on auto-probing instead of hardcoded toolchain includes**: OpenEmbeddLint automatically probes target triples, system includes and identity macros from the compiler recorded in `compile_commands.json`; do not copy host-specific `-isystem` paths into `static.extra_args`.
+   - **Keep personal or temporary overrides out of Git**: pass `--config <external-path.json>` for one-off local experiments instead of polluting the shared project config.
+
 ## Native clang-tidy rules
 
 For each translation unit, the runner uses the nearest `.clang-tidy` between its source directory and the project root. If none exists, it uses the skill's `defaults/.clang-tidy`. The default file is JSON, which clang-tidy accepts as YAML; project files may use either syntax. Project configurations use clang-tidy's native inheritance and replace the skill fallback, rather than merging with it. To add a first project rule while retaining the baseline, copy `defaults/.clang-tidy` into the project and extend it. Do not reduce existing quality policies merely to obtain a pass.
 
-The skill fallback retains cognitive complexity 25, function statement count 100, line count 200, branch count 30, parameter count 8, nesting 5 and variable count 30. Cognitive complexity, function size and branch-clone diagnostics are errors through `WarningsAsErrors`; other clang-tidy warnings remain advisory. Lizard separately reports McCabe CCN/NLOC/total length. Correctness and readability now run in one clang-tidy invocation per selected translation unit. Each issue retains its own dimension; there is no separate `readability` check.
+The skill fallback enables 10 generic C/C++ check families (`bugprone-*`, `clang-analyzer-*`, `readability-*`, `cert-*`, `misc-*`, `performance-*`, `portability-*`, `concurrency-*`, `cppcoreguidelines-*`, `modernize-*`) while excluding platform/framework-specific families and 10 conflicting or high-noise checks (`readability-redundant-parentheses`, `cppcoreguidelines-macro-to-enum`, `cppcoreguidelines-avoid-non-const-global-variables`, `misc-include-cleaner`, `bugprone-easily-swappable-parameters`, `bugprone-reserved-identifier`, `cppcoreguidelines-avoid-magic-numbers`, `modernize-avoid-c-style-cast`, `modernize-use-trailing-return-type`, `readability-trailing-comma`). All enabled checks default to blocking errors through `WarningsAsErrors: "*"`. Complexity limits remain cognitive complexity 25, function statement count 100, line count 200, branch count 30, parameter count 8, nesting 5 and variable count 30. Lizard separately reports McCabe CCN/NLOC/total length. Correctness and readability run in one clang-tidy invocation per selected translation unit. Each issue retains its own dimension; there is no separate `readability` check.
 
 `--checks` appends native check globs (include `-*` to replace the selection); `--header-filter` overrides the native header filter. The detailed clang-tidy check records the selected native configuration in `metrics.config_files`. Query checks are enabled by the runner with `--experimental-custom-checks`; do not put that analyzer switch into `static.extra_args`, which contains compiler arguments. A malformed query's `[clang-tidy-config]` warning is an execution error even when clang-tidy returns zero. Query rules remain experimental and need regression checks after tool upgrades.
 
@@ -57,22 +79,22 @@ Limits are explicit:
 
 ## MISRA-C:2012
 
-The bundled open-source Cppcheck addon provides partial automatic MISRA-C:2012 checking. Enable it with `--misra-c2012` for one run, or in the existing flow file:
+The bundled open-source Cppcheck addon provides partial automatic MISRA-C:2012 checking. It is enabled by default (`static.misra_c2012: true`); disable it per run with `--no-misra-c2012` or in `.c-verify.json`:
 
 ```json
 {
   "schema_version": 2,
-  "static": {"misra_c2012": true}
+  "static": {"misra_c2012": false}
 }
 ```
 
-It runs through the existing Cppcheck pass on selected `.c` translation units, including their headers. C++ units retain normal Cppcheck analysis and are not claimed as MISRA-C checks. MISRA findings retain native IDs such as `misra-c2012-15.1`, source coordinates and blocking severity. They participate in the existing paired incremental attribution. The default remains disabled; enabling it in the generic skill does not automatically enable it in every project. Skipping Cppcheck while requesting this check is an error.
+It runs through the existing Cppcheck pass on selected `.c` translation units, including their headers. C++ units retain normal Cppcheck analysis and are not claimed as MISRA-C checks. MISRA findings retain native IDs such as `misra-c2012-15.1`, source coordinates and blocking severity by default, while 10 high-noise/single-TU Advisory rules (`2.3`, `2.4`, `2.5`, `8.7`, `11.4`, `11.5`, `15.4`, `15.5`, `19.2`, `20.10`) default to `warning` through built-in `severity_overrides` (`8.9` and all Mandatory/Required rules remain `error`). They participate in the existing paired incremental attribution. Explicitly combining `--misra-c2012` with `--skip-cppcheck` or `--profile fuzz` is an error; `--skip-cppcheck` alone skips the entire Cppcheck/MISRA pass cleanly.
 
 The runner uses the private addon and the current absolute Python interpreter; no implicit `python` lookup is used. Generated addon settings, dumps and cross-unit data go to the run artifact directory. A missing addon, explicitly configured missing rule-text file, malformed output or addon failure is an execution error, never a clean check.
 
 OpenEmbeddLint does not redistribute MISRA guideline text. Detection and rule IDs work without it. Optional, separately authorized text is discovered from `~/misra-c2012-rule-texts.txt` directly in the user's home directory on every platform, or from the absolute file named by `OPENEMBEDDLINT_MISRA_RULE_TEXTS`. The explicit environment setting takes precedence. Projects only enable the check and configure reviewed suppressions; the removed `static.misra_rule_texts` option remains rejected. When present, the adapter copies the file into external run artifacts and uses a simple relative filename to avoid addon argument encoding issues. Incremental verification fingerprints the selected user resource, including an absent default file, so creation or mutation during analysis prevents a pass. The text remains private and is excluded from Git, wheels and source releases.
 
-Use the existing top-level `suppressions` for reviewed MISRA deviations, for example `check: "misra-c2012-15.1"` with a narrow `path` and a mandatory `reason`. Suppressed findings remain auditable. All enabled MISRA findings use `severity: error`, including rules categorized as Advisory by MISRA; standard classification and project gate severity are different fields. Incremental mode can accept unchanged existing violations while blocking newly introduced ones. Tool and context failures cannot be suppressed into a pass.
+Use the existing top-level `severity_overrides` to downgrade or promote specific MISRA rules (e.g. `check: "misra-c2012-15.5"` back to `"error"` or `check: "misra-c2012-12.1"` to `"warning"`), and top-level `suppressions` for reviewed MISRA deviations, for example `check: "misra-c2012-15.1"` with a narrow `path` and a mandatory `reason`. Suppressed findings remain auditable. Incremental mode can accept unchanged existing violations while blocking newly introduced ones. Tool and context failures cannot be suppressed or downgraded into a pass.
 
 `metrics.misra_c2012` records the checked C units and explicitly labels coverage as partial. Whole-program analysis, all shipped configurations, directives, manual review and deviation/compliance acceptance are not established by this selected-unit addon pass. Do not relabel it as complete MISRA-C:2012 compliance or as C:2023 support. See the [upstream addon description](https://github.com/cppcheck-opensource/cppcheck/blob/main/addons/README.md).
 
@@ -119,6 +141,22 @@ Lizard's `cyclomatic` configuration independently controls `ccn_threshold=30`, `
 {
   "schema_version": 2,
   "cyclomatic": {"metric_policies": {"length": "report_only"}}
+}
+```
+
+`static.cppcheck_warnings_as_errors` defaults to `true`, promoting Cppcheck `warning`, `style`, `performance` and `portability` findings to blocking `error` (`information` remains `info`). Set it to `false` to restore advisory non-error Cppcheck findings.
+
+## Severity overrides
+
+Use top-level `severity_overrides` to uniformly downgrade errors to `warning`/`info` or promote warnings back to `error` across all engines (clang-tidy including rule aliases, Cppcheck, MISRA-C:2012, Lizard, clang-format and `project_rule`). Entries append across skill defaults, `.c-verify.json` and `--config`; the last matching rule wins. Each entry requires `check` (exact ID or glob) and `severity` (`error`, `warning` or `info`), with optional `path`, `message`, `symbol`, `line_pattern` and `reason`. Compilation-context and configuration errors (`is_context_error`) can never be downgraded.
+
+```json
+{
+  "schema_version": 2,
+  "severity_overrides": [
+    {"check": "readability-magic-numbers", "severity": "warning", "path": "src/legacy/*"},
+    {"check": "misra-c2012-15.5", "severity": "error"}
+  ]
 }
 ```
 

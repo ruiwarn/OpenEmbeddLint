@@ -2,9 +2,10 @@
   "schema_version": 2,
   "static": {
     "cppcheck_enable": "warning,performance,portability,style",
+    "cppcheck_warnings_as_errors": true,
     "cppcheck_defines": [],
     "cppcheck_includes": [],
-    "misra_c2012": false,
+    "misra_c2012": true,
     "extra_args": [],
     "allow_without_compdb": false
   },
@@ -31,6 +32,58 @@
     ".git/"
   ],
   "commands": [],
+  "severity_overrides": [
+    {
+      "check": "misra-c2012-2.3",
+      "severity": "warning",
+      "reason": "Single-TU analysis reports cross-file header types as unused"
+    },
+    {
+      "check": "misra-c2012-2.4",
+      "severity": "warning",
+      "reason": "Single-TU analysis reports cross-file header tags as unused"
+    },
+    {
+      "check": "misra-c2012-2.5",
+      "severity": "warning",
+      "reason": "Single-TU analysis reports cross-file header macros as unused"
+    },
+    {
+      "check": "misra-c2012-8.7",
+      "severity": "warning",
+      "reason": "Single-TU analysis cannot see external callers in other translation units"
+    },
+    {
+      "check": "misra-c2012-11.4",
+      "severity": "warning",
+      "reason": "Embedded MMIO and fixed-address flash access commonly convert between integer and pointer"
+    },
+    {
+      "check": "misra-c2012-11.5",
+      "severity": "warning",
+      "reason": "Embedded callbacks and RTOS APIs commonly pass context through void pointers"
+    },
+    {
+      "check": "misra-c2012-15.4",
+      "severity": "warning",
+      "reason": "Multiple loop break statements are often clearer than extra state flags"
+    },
+    {
+      "check": "misra-c2012-15.5",
+      "severity": "warning",
+      "reason": "Early-return guard clauses reduce nesting and cognitive complexity"
+    },
+    {
+      "check": "misra-c2012-19.2",
+      "severity": "warning",
+      "reason": "Embedded protocol frames and register layouts commonly use unions"
+    },
+    {
+      "check": "misra-c2012-20.10",
+      "severity": "warning",
+      "reason": "Embedded logging, section export and macro frameworks commonly use # and ##"
+    }
+  ],
   "suppressions": [],
   "coverage": null,
   "fuzz": [],

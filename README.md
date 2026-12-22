@@ -3,7 +3,7 @@
 English | [简体中文](README.zh-CN.md)
 
 Deterministic C/C++ verification and incremental quality gates for embedded projects.
-Run clang-tidy, Cppcheck, optional MISRA-C:2012 checks, clang-format and Lizard
+Run clang-tidy, Cppcheck, MISRA-C:2012 checks, clang-format and Lizard
 through one CLI. Developers, CI and AI coding agents share the same engine.
 
 ## Features
@@ -24,7 +24,7 @@ Requires Python 3.10+. Incremental gates also require Git. Install
 [pipx](https://pipx.pypa.io/stable/how-to/install-pipx.html), then:
 
 ```sh
-pipx install https://github.com/ruiwarn/OpenEmbeddLint/releases/download/v3.0.1/openembeddlint-3.0.1-py3-none-any.whl
+pipx install https://github.com/ruiwarn/OpenEmbeddLint/releases/download/v3.3.0/openembeddlint-3.3.0-py3-none-any.whl
 pipx ensurepath
 openembeddlint --version
 openembeddlint-tools install
@@ -183,9 +183,8 @@ The real source tree and Git index are not modified.
 
 ## Configuration and reports
 
-- `.clang-tidy`: native checks, options and warning/error policy.
-- `.c-verify.json` (schema 2): compilation context, Cppcheck, complexity limits,
-  reviewed suppressions and project verification commands.
+- `.clang-tidy`: native checks, options and warning/error policy (fallback enables strict generic C/C++ families with `WarningsAsErrors: "*"`).
+- `.c-verify.json` (schema 2): compilation context, Cppcheck (`cppcheck_warnings_as_errors` and `misra_c2012` enabled by default), complexity limits, cross-engine `severity_overrides`, reviewed `suppressions` and project verification commands.
 
 The established flow filename remains `.c-verify.json`; there is no second copy.
 See [configuration](references/configuration.md) and the
@@ -218,13 +217,19 @@ Incremental reports keep the full scan status separate from the change gate.
 ## MISRA-C:2012
 
 ```sh
-openembeddlint --project-root . --git-modified --misra-c2012
+openembeddlint --project-root . --git-modified
+openembeddlint --project-root . --git-modified --no-misra-c2012
 ```
 
-Alternatively enable `static.misra_c2012`. The open-source Cppcheck addon checks
+`static.misra_c2012` is enabled by default (disable per run with `--no-misra-c2012`
+or per project with `"misra_c2012": false`). The open-source Cppcheck addon checks
 selected C units and their headers. It provides partial automatic coverage,
-not full compliance certification. Findings are blocking errors and participate
-in incremental comparison. Scoped, reasoned suppressions remain auditable.
+not full compliance certification. Findings default to blocking errors and participate
+in incremental comparison; 10 high-noise/single-TU Advisory rules (`2.3`, `2.4`, `2.5`,
+`8.7`, `11.4`, `11.5`, `15.4`, `15.5`, `19.2`, `20.10`) default to `warning` via
+`severity_overrides` while `8.9` and all Mandatory/Required rules remain `error`.
+Projects can promote or downgrade any rule via `severity_overrides`, and scoped,
+reasoned `suppressions` remain auditable.
 
 MISRA guideline text is not redistributed. Detection and rule IDs work without
 it. If you have separately authorized text, put `misra-c2012-rule-texts.txt`

@@ -280,5 +280,55 @@ class PortabilityAndSuppressionTests(unittest.TestCase):
         self.assertEqual((scan_compact["issues_omitted"], scan_compact["omitted_by_rule"]), (3, {"r2": 2, "r1": 1}))
 
 
+class SeverityOverrideTests(unittest.TestCase):
+    def test_severity_overrides_last_match_wins_and_matches_aliases(self):
+        result = CheckResult("clang-tidy", "correctness", PASS)
+        overrides = [
+            {"check": "readability-*", "severity": "warning"},
+            {"check": "readability-magic-numbers", "severity": "info", "path": "src/demo.c"},
+        ]
+        append_issue(
+            result,
+            Issue(file="src/demo.c", line=4, rule="cppcoreguidelines-avoid-magic-numbers", severity="error", message="42 is magic"),
+            [],
+            severity_overrides=overrides,
+            rule_aliases=["cppcoreguidelines-avoid-magic-numbers", "readability-magic-numbers"],
+        )
+        self.assertEqual(len(result.issues), 1)
+        self.assertEqual(result.issues[0].severity, "info")
+
+    def test_context_error_cannot_be_downgraded_by_severity_overrides(self):
+        result = CheckResult("clang-tidy", "correctness", PASS)
+        append_issue(
+            result,
+            Issue(file="src/a.c", line=1, rule="clang-diagnostic-error", severity="error", message="'missing.h' file not found"),
+            [],
+            severity_overrides=[{"check": "*", "severity": "warning"}],
+        )
+        self.assertEqual(result.issues[0].severity, "error")
+
+    def test_load_config_appends_severity_overrides_and_validates_line_pattern(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".c-verify.json").write_text(json.dumps({
+                "schema_version": 2,
+                "severity_overrides": [
+                    {"check": "misra-c2012-15.5", "severity": "error"},
+                    {"check": "readability-magic-numbers", "severity": "warning"},
+                ],
+            }), encoding="utf-8")
+            config, _ = load_config(root, None)
+            checks = [(item["check"], item["severity"]) for item in config["severity_overrides"]]
+            self.assertIn(("misra-c2012-2.5", "warning"), checks)
+            self.assertEqual(checks[-2:], [("misra-c2012-15.5", "error"), ("readability-magic-numbers", "warning")])
+            self.assertNotIn(("misra-c2012-8.9", "warning"), checks)
+            (root / ".c-verify.json").write_text(json.dumps({
+                "schema_version": 2,
+                "severity_overrides": [{"check": "r", "severity": "warning", "line_pattern": "[bad"}],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(Exception, "severity_overrides"):
+                load_config(root, None)
+
+
 if __name__ == "__main__":
     unittest.main()

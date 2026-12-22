@@ -3,7 +3,7 @@
 [English](README.md) | 简体中文
 
 面向嵌入式工程的 C/C++ 验证 CLI 和增量质量门禁。通过一个入口运行 clang-tidy、
-Cppcheck、可选的 MISRA-C:2012 检查、clang-format 和 Lizard。
+Cppcheck、MISRA-C:2012 检查、clang-format 和 Lizard。
 开发者、CI 和 AI 编程工具共用同一套检查核心。
 
 ## 功能
@@ -23,7 +23,7 @@ Cppcheck、可选的 MISRA-C:2012 检查、clang-format 和 Lizard。
 [pipx](https://pipx.pypa.io/stable/how-to/install-pipx.html)，然后执行：
 
 ```sh
-pipx install https://github.com/ruiwarn/OpenEmbeddLint/releases/download/v3.0.1/openembeddlint-3.0.1-py3-none-any.whl
+pipx install https://github.com/ruiwarn/OpenEmbeddLint/releases/download/v3.3.0/openembeddlint-3.3.0-py3-none-any.whl
 pipx ensurepath
 openembeddlint --version
 openembeddlint-tools install
@@ -157,8 +157,8 @@ HEAD，`--baseline <commit>` 可以更换基线，也可以为指定文件扫描
 
 ## 配置与报告
 
-- `.clang-tidy`：原生检查规则、选项和警告/错误策略。
-- `.c-verify.json`（schema 2）：编译上下文、Cppcheck、复杂度阈值、经评审的屏蔽及工程命令。
+- `.clang-tidy`：原生检查规则、选项和警告/错误策略（默认开启 10 组通用 C/C++ 规则家族并启用 `WarningsAsErrors: "*"`）。
+- `.c-verify.json`（schema 2）：编译上下文、Cppcheck（默认开启 `cppcheck_warnings_as_errors` 与 `misra_c2012`）、复杂度阈值、跨引擎 `severity_overrides` 严重度覆写、经评审的 `suppressions` 屏蔽及工程命令。
 
 现有流程文件名继续使用 `.c-verify.json`，不增加第二份配置。
 详见[工程配置](references/configuration.md)和[报告契约](references/report-contract.md)。
@@ -188,12 +188,16 @@ openembeddlint --project-root . --git-modified --detail
 ## MISRA-C:2012
 
 ```sh
-openembeddlint --project-root . --git-modified --misra-c2012
+openembeddlint --project-root . --git-modified
+openembeddlint --project-root . --git-modified --no-misra-c2012
 ```
 
-也可以开启 `static.misra_c2012`。开源 Cppcheck 检测器检查选中的 C 编译单元及其头文件，
-只提供部分自动检查，不能作为完整合规认证。违规按错误阻断，参与增量比较；
-带理由、限定范围的屏蔽继续保留审计记录。
+`static.misra_c2012` 默认开启（可通过 `--no-misra-c2012` 单次关闭，或在工程配置中设为 `false`）。
+开源 Cppcheck 检测器检查选中的 C 编译单元及其头文件，只提供部分自动检查，不能作为完整合规认证。
+违规默认按错误阻断并参与增量比较；10 条单 TU 误报或嵌入式高频 Advisory 规则（`2.3`、`2.4`、`2.5`、
+`8.7`、`11.4`、`11.5`、`15.4`、`15.5`、`19.2`、`20.10`）通过内置 `severity_overrides` 默认降级为 `warning`，
+`8.9` 及全部 Mandatory/Required 规则保持 `error`。工程可通过 `severity_overrides` 自由升降级任意规则，
+带理由、限定范围的 `suppressions` 屏蔽继续保留审计记录。
 
 公开版本不分发 MISRA 规则原文，不提供原文也能检测并显示规则编号。如有单独授权的文本，
 将 `misra-c2012-rule-texts.txt` 直接放在自己的用户主目录：
