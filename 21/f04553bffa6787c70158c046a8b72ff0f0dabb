@@ -1,0 +1,36 @@
+README.md
+  h_927be59fb6fa2b 27
+README.zh-CN.md
+  h_927be59fb6fa2b 26
+SKILL.md
+  h_927be59fb6fa2b 8,13,16-18,20,22,24,26,28,30-32,34,36-41
+defaults/.clang-tidy
+  h_927be59fb6fa2b 3
+references/project-config-authoring.md
+  h_927be59fb6fa2b 1-49
+scripts/cverify/__init__.py
+  h_927be59fb6fa2b 3
+scripts/cverify/checks.py
+  h_927be59fb6fa2b 49-51,202-210,308-312,314,319-322,587-588,590,851,866-870,978
+scripts/cverify/cli.py
+  h_927be59fb6fa2b 197-199,202
+scripts/cverify/incremental/attribution.py
+  h_927be59fb6fa2b 249-256
+scripts/cverify/report.py
+  h_927be59fb6fa2b 77-79,96-97,131-132,140,143-146,148-149,164-166,169-177,179-196,198-200,226,233-237,255-256,262-263,297,299-300,306-310,314,316,322-323
+tests/test_core.py
+  h_927be59fb6fa2b 12,15-16,333-412
+tests/test_integration.py
+  h_927be59fb6fa2b 79-80,476-503
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.0",
+  "base_commit_sha": "21f04553bffa6787c70158c046a8b72ff0f0dabb",
+  "prompts": {},
+  "humans": {
+    "h_927be59fb6fa2b": {
+      "author": "cloudcli <cloudli@mail.com>"
+    }
+  }
+}
