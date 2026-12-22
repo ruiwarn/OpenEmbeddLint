@@ -1,0 +1,58 @@
+.github/workflows/package.yml
+  h_927be59fb6fa2b 42,44
+README.md
+  h_927be59fb6fa2b 27
+README.zh-CN.md
+  h_927be59fb6fa2b 26
+SKILL.md
+  h_927be59fb6fa2b 3,17-18,26,30,32,39
+config.schema.json
+  h_927be59fb6fa2b 35-70,137-145,165-211
+defaults/.clang-tidy
+  h_927be59fb6fa2b 3
+defaults/config.json
+  h_927be59fb6fa2b 34-52
+references/configuration.md
+  h_927be59fb6fa2b 73-75,274-280
+references/project-config-authoring.md
+  h_927be59fb6fa2b 3,5,7-17,22-24,29-37,39,41,46-49,51,56-58,60-63
+scripts/cverify/__init__.py
+  h_927be59fb6fa2b 3
+scripts/cverify/checks.py
+  h_927be59fb6fa2b 8,48,219-238,241,408-432,436,654-655,707-714,1036-1133,1183-1187,1191-1196,1199-1210,1219-1246
+scripts/cverify/cli.py
+  h_927be59fb6fa2b 8,30-38,40-41,43,69-75,174-175,178-179,187,206,343-372,395-480,494-515,517-519,542-545,548-561,570-573,582-607,628-629,650-655,691-693,715-735
+scripts/cverify/compilation.py
+  h_927be59fb6fa2b 181
+scripts/cverify/compiler.py
+  h_927be59fb6fa2b 1-778
+scripts/cverify/execution.py
+  h_927be59fb6fa2b 128-152
+scripts/cverify/incremental/attribution.py
+  h_927be59fb6fa2b 245-250
+scripts/cverify/incremental/runner.py
+  h_927be59fb6fa2b 11,13,15-18,128-135,139-198,217,248,264,279-563,565-566,576-586,593,601-605,624,644-648
+scripts/cverify/policy.py
+  h_927be59fb6fa2b 1-415
+scripts/cverify/report.py
+  h_927be59fb6fa2b 118-119,257-258
+scripts/cverify/stack.py
+  h_927be59fb6fa2b 1-439
+scripts/cverify/targets.py
+  h_927be59fb6fa2b 1-446
+tests/test_embedded_v340.py
+  h_927be59fb6fa2b 1-647
+tests/test_integration.py
+  h_927be59fb6fa2b 564,569-575
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.0",
+  "base_commit_sha": "dac83de3b1b23475ea8ef8ef1a3d820945f3e847",
+  "prompts": {},
+  "humans": {
+    "h_927be59fb6fa2b": {
+      "author": "cloudcli <cloudli@mail.com>"
+    }
+  }
+}
