@@ -8,9 +8,14 @@ import types
 from pathlib import Path
 
 from .. import __version__
+from ..checks import run_clang_format, run_coverage, run_cyclomatic, run_project_command
 from ..compilation import HEADER_SUFFIXES, SOURCE_SUFFIXES, compilation_entries, locate_compdb
+from ..execution import ERROR, FAIL, PASS, SKIP, CheckResult
 from ..installation import cache_directory, misra_rule_texts
-from ..report import dump_report_json
+from ..policy import evaluate_policy_guard
+from ..report import dump_report_json, full_document, summarize
+from ..stack import run_stack_usage
+from ..targets import TargetSpec, files_for_target, resolve_targets
 from .attribution import compare_reports
 from .context import including_units, input_digest, remap_config, remap_database, validate_compilation_scope
 from .snapshots import POLICY_FILES, capture, file_digest, git, safe_path, synchronize_policy
@@ -120,10 +125,77 @@ def snapshot_scope(args, root, destination, load_config):
         if any((parent / ".clang-tidy").is_file() for tree in (root, after) for parent in tree.parents):
             gaps.append("clang-tidy inheritance outside the repository is not frozen; use self-contained project policies")
     names = selected_names(args, root, after, changed, config)
+    policy_check = evaluate_policy_guard(
+        before, after, sorted(changed | names), renames, config,
+        cli_fail=bool(getattr(args, "fail_on_policy_change", False)),
+        cli_allow=bool(getattr(args, "allow_policy_change", False)),
+        explicit_config=explicit,
+    )
+    if policy_check.status in (FAIL, ERROR):
+        return before, after, names, renames, identity, config, sources, gaps, sorted(set(advisory)), policy_check, set(changed)
     if not names and not args.allow_empty:
         raise ValueError("no C/C++ files selected; use --allow-empty only for a legitimate empty scope")
     synchronize_policy(before, after)
-    return before, after, names, renames, identity, config, sources, gaps, sorted(set(advisory))
+    return before, after, names, renames, identity, config, sources, gaps, sorted(set(advisory)), policy_check, set(changed)
+
+
+def _coverage_changed_sources(changed_set: set[str], names: set[str], renames: dict[str, str], before: Path, after: Path) -> list[str]:
+    """Compute actual changed or newly added production sources (excluding unchanged -f selections and deletions)."""
+    newly_added = {n for n in names if not (before / renames.get(n, n)).exists()}
+    return sorted(
+        n for n in (changed_set | newly_added)
+        if Path(n).suffix.lower() in SOURCE_SUFFIXES and (after / n).is_file()
+    )
+
+
+def _short_circuit_policy_document(
+    args, root, toolchain, output, before, after, names, renames, identity, sources, gaps, advisory, policy_check,
+) -> dict:
+    """Return an immediate blocking incremental document without probing compilers or running candidate commands/scans."""
+    manifests = {"baseline": snapshot_manifest(before), "current": snapshot_manifest(after)}
+    check_dict = policy_check.to_dict()
+    status = FAIL if check_dict["status"] == FAIL else ERROR
+    complete = check_dict["status"] != ERROR
+    summary = {
+        "status": status, "complete": complete,
+        "files": len(check_dict.get("files", [])), "checks": 1,
+        "issues": len(check_dict.get("issues", [])),
+        "errors": sum(i["severity"] == "error" for i in check_dict.get("issues", [])),
+        "warnings": sum(i["severity"] == "warning" for i in check_dict.get("issues", [])),
+        "gaps": len(check_dict.get("gaps", [])), "skipped": 0, "suppressed": 0,
+    }
+    base_report = output / "baseline" / "report.json"
+    curr_report = output / "current" / "report.json"
+    base_doc = {
+        "schema_version": 1, "profile": args.profile, "project_root": str(before),
+        "tool_platform": toolchain.platform, "tool_root": str(toolchain.root),
+        "config_sources": sources, "selected_files": [], "report_path": str(base_report),
+        "checks": [], "requirements": [],
+        "summary": {"status": PASS, "complete": True, "files": 0, "checks": 0, "issues": 0, "errors": 0, "warnings": 0, "gaps": 0, "skipped": 0, "suppressed": 0},
+    }
+    curr_doc = {
+        "schema_version": 1, "profile": args.profile, "project_root": str(after),
+        "tool_platform": toolchain.platform, "tool_root": str(toolchain.root),
+        "config_sources": sources, "selected_files": sorted(names), "report_path": str(curr_report),
+        "checks": [check_dict], "requirements": [], "summary": summary,
+    }
+    base_report.parent.mkdir(parents=True, exist_ok=True)
+    curr_report.parent.mkdir(parents=True, exist_ok=True)
+    base_report.write_text(dump_report_json(base_doc), encoding="utf-8")
+    curr_report.write_text(dump_report_json(curr_doc), encoding="utf-8")
+    gate = compare_reports(base_doc, curr_doc, before, after, renames, gaps)
+    if advisory:
+        gate["advisory_non_source_changes"] = advisory
+    manifest_path = output / "snapshots.json"
+    manifest_path.write_text(json.dumps(manifests, ensure_ascii=False, indent=2), encoding="utf-8")
+    identity["source_manifest"] = str(manifest_path)
+    identity["source_digest"] = hashlib.sha256(json.dumps(manifests, sort_keys=True).encode()).hexdigest()
+    return {
+        **curr_doc,
+        "project_root": str(root),
+        "report_path": str(output / "report.json"),
+        "gate": {**gate, **identity, "scope": sorted(names), "baseline_report": str(base_report), "current_report": str(curr_report)},
+    }
 
 
 def verify_origin(root, identity, manifest, staged, timeout):
@@ -142,7 +214,7 @@ def _normalize_text(value: str, before: Path, after: Path) -> str:
     return value
 
 
-def _baseline_cache_key(args, toolchain, identity, side_names, before, after, database, config, digest, compdb_source):
+def _baseline_cache_key(args, toolchain, identity, side_names, before, after, database, config, digest, compdb_source, target_id="default"):
     resolved_compdb = str(compdb_source.resolve()) if compdb_source else None
     before_resolved = before.resolve()
     entries = []
@@ -173,6 +245,7 @@ def _baseline_cache_key(args, toolchain, identity, side_names, before, after, da
     misra_active = not args.skip_cppcheck and not getattr(args, "no_misra_c2012", False) and (args.misra_c2012 or config["static"].get("misra_c2012"))
     payload = {
         "version": __version__,
+        "target": target_id,
         "platform": toolchain.platform,
         "tool_root": str(toolchain.root),
         "commit": identity["baseline_commit"],
@@ -188,6 +261,7 @@ def _baseline_cache_key(args, toolchain, identity, side_names, before, after, da
             "skip_format": args.skip_format, "skip_cyclomatic": args.skip_cyclomatic,
             "misra_c2012": bool(args.misra_c2012),
             "no_misra_c2012": bool(getattr(args, "no_misra_c2012", False)),
+            "strict_clang": bool(getattr(args, "strict_clang", False)),
         },
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
@@ -202,7 +276,294 @@ def _prune_cache(directory: Path, max_entries: int = 64) -> None:
         pass
 
 
+def _attach_policy_check(document: dict, policy_check: CheckResult) -> None:
+    if (
+        policy_check.status == PASS
+        and not policy_check.issues
+        and policy_check.metrics.get("mode") != "fail"
+        and not policy_check.metrics.get("explicitly_allowed")
+    ):
+        return
+    document["checks"].insert(0, policy_check.to_dict())
+    # Recompute summary directly from check dicts
+    checks = document["checks"]
+    if any(c["status"] == FAIL for c in checks):
+        status = FAIL
+    elif any(c["status"] == ERROR for c in checks):
+        status = ERROR
+    elif any(c["status"] == SKIP and c.get("required") for c in checks):
+        status = "INCOMPLETE"
+    else:
+        status = PASS
+    complete = not any(c["status"] == ERROR or (c.get("required") and c["status"] == SKIP) for c in checks)
+    document["summary"] = {
+        "status": status,
+        "complete": complete,
+        "files": len({f for c in checks for f in c.get("files", [])}),
+        "checks": len(checks),
+        "issues": sum(len(c.get("issues", [])) for c in checks),
+        "errors": sum(i["severity"] == "error" for c in checks for i in c.get("issues", [])),
+        "warnings": sum(i["severity"] == "warning" for c in checks for i in c.get("issues", [])),
+        "gaps": sum(len(c.get("gaps", [])) for c in checks),
+        "skipped": sum(c["status"] == SKIP for c in checks),
+        "suppressed": sum(len((c.get("metrics") or {}).get("suppressed", [])) for c in checks),
+    }
+
+
+def _run_multi_target_incremental(
+    args, root, toolchain, output, before, after, names, renames, identity, config, sources, gaps, advisory, policy_check, changed_set, targets, scan, jobs, driver_cache,
+):
+    digest = input_digest(Path(source) for source in sources)
+    if not args.skip_cppcheck and not getattr(args, "no_misra_c2012", False) and (args.misra_c2012 or config["static"].get("misra_c2012")):
+        digest.update(input_digest([misra_rule_texts()]))
+
+    manifests = {"baseline": snapshot_manifest(before), "current": snapshot_manifest(after)}
+    changed_list = _coverage_changed_sources(changed_set, names, renames, before, after)
+    policy_blocked = policy_check.status in (FAIL, ERROR)
+    all_before_checks: list[dict] = []
+    all_after_checks: list[dict] = []
+    all_scope: set[str] = set(names)
+    covered_sources: set[str] = set()
+    selected_headers_before = {renames.get(n, n) for n in names if Path(n).suffix.lower() in HEADER_SUFFIXES and (before / renames.get(n, n)).is_file()}
+    selected_headers_after = {n for n in names if Path(n).suffix.lower() in HEADER_SUFFIXES and (after / n).is_file()}
+    covered_headers_before: set[str] = set()
+    covered_headers_after: set[str] = set()
+    any_cached = False
+    target_ids = [t.id for t in targets]
+    ran_targets: list[str] = []
+
+    for target in targets:
+        if target.compdb is None:
+            gaps.append(f"target '{target.id}': compilation database not found")
+            continue
+        t_dir = output / "targets" / target.id
+        t_base_dir = t_dir / "baseline"
+        t_curr_dir = t_dir / "current"
+        t_base_dir.mkdir(parents=True, exist_ok=True)
+        t_curr_dir.mkdir(parents=True, exist_ok=True)
+        t_config = copy.deepcopy(config)
+        if target.extra_args:
+            t_config["static"]["extra_args"] = [*t_config["static"].get("extra_args", []), *target.extra_args]
+        t_config["commands"] = []
+        t_config["coverage"] = None
+        t_config["stack_usage"] = {"enabled": False}
+        t_config["targets"] = []
+
+        t_digest = input_digest([p for p in (target.compdb, target.source_compdb) if p is not None and p.is_file()])
+        db_before = remap_database(target.compdb, root, before, t_base_dir / "compile_commands.json", after, renames, t_digest)
+        db_after = remap_database(target.compdb, root, after, t_curr_dir / "compile_commands.json", after, None, t_digest)
+        cfg_before = remap_config(t_config, root, before, after)
+        cfg_after = remap_config(t_config, root, after, after)
+
+        curr_entries = {Path(e["file"]).resolve().relative_to(after.resolve()).as_posix() for e in compilation_entries(db_after) if Path(e["file"]).resolve().is_relative_to(after.resolve())}
+        base_entries = {Path(e["file"]).resolve().relative_to(before.resolve()).as_posix() for e in compilation_entries(db_before) if Path(e["file"]).resolve().is_relative_to(before.resolve())}
+        t_names = {n for n in names if Path(n).suffix.lower() in HEADER_SUFFIXES or n in curr_entries}
+        if not t_names:
+            continue
+        # Expand header dependencies independently on baseline and current so we track exact per-side coverage
+        for side_label, tree, db_side, cfg_side, sel_hdrs, cov_hdrs in (
+            ("baseline", before, db_before, cfg_before, selected_headers_before, covered_headers_before),
+            ("current", after, db_after, cfg_after, selected_headers_after, covered_headers_after),
+        ):
+            hdr_paths = {(tree / h).resolve() for h in sel_hdrs if (tree / h).is_file()}
+            units, missing, dependencies = including_units(
+                tree, hdr_paths, db_side, cfg_side, toolchain, t_dir / side_label, args.timeout,
+                None if hdr_paths else t_names, jobs=jobs, driver_cache=driver_cache,
+            )
+            t_names.update(units)
+            missing_rel: set[str] = set()
+            for g in missing:
+                if g.startswith("no including translation unit found: "):
+                    missing_rel.add(g[len("no including translation unit found: "):].strip())
+                else:
+                    gaps.append(g)
+            cov_hdrs.update(sel_hdrs - missing_rel)
+            gaps.extend("dependency bypassed the source snapshot: " + str(p) for p in dependencies if p.is_relative_to(root) and (after / p.relative_to(root)).is_file())
+            t_digest.update(input_digest(dependencies))
+
+        t_names = {n for n in t_names if Path(n).suffix.lower() in HEADER_SUFFIXES or n in curr_entries}
+        t_sources_after = {n for n in t_names if Path(n).suffix.lower() in SOURCE_SUFFIXES and n in curr_entries and (after / n).is_file()}
+        if not t_sources_after:
+            continue
+        ran_targets.append(target.id)
+        covered_sources.update(t_sources_after)
+        all_scope.update(t_names)
+        t_base_names = {renames.get(n, n) for n in t_names if renames.get(n, n) in base_entries or Path(n).suffix.lower() in HEADER_SUFFIXES}
+        validate_compilation_scope(db_before, before, {n for n in t_base_names if Path(n).suffix.lower() in SOURCE_SUFFIXES and (before / n).is_file()})
+        validate_compilation_scope(db_after, after, t_sources_after)
+        digest.update(t_digest)
+
+        t_curr_args = copy.copy(args)
+        t_curr_args.header_filter = args.header_filter if args.header_filter is not None else ".*"
+        t_curr_args.jobs = jobs
+        t_curr_args._driver_cache = driver_cache
+        t_curr_args.skip_format = True
+        t_curr_args.skip_cyclomatic = True
+        t_curr_args.profile = "quick"
+        t_base_args = copy.copy(t_curr_args)
+
+        base_files = sorted(before / n for n in t_base_names if (before / n).is_file())
+        curr_files = sorted(after / n for n in t_names if (after / n).is_file())
+        t_baseline = scan(t_base_args, before, toolchain, cfg_before, base_files, db_before, t_base_dir, sources)
+        t_current = scan(t_curr_args, after, toolchain, cfg_after, curr_files, db_after, t_curr_dir, sources)
+        for doc_checks, dest_list in ((t_baseline["checks"], all_before_checks), (t_current["checks"], all_after_checks)):
+            for chk in doc_checks:
+                if chk["id"] in ("maintainability-review", "source-scope", "requirements", "acceptance"):
+                    continue
+                chk_copy = copy.deepcopy(chk)
+                chk_copy["id"] = f"{chk['id']}@{target.id}"
+                chk_copy.setdefault("metrics", {})["target"] = target.id
+                dest_list.append(chk_copy)
+
+    for hdr in sorted(selected_headers_before - covered_headers_before):
+        gaps.append(f"no including translation unit found (baseline): {hdr}")
+    for hdr in sorted(selected_headers_after - covered_headers_after):
+        gaps.append(f"no including translation unit found (current): {hdr}")
+    uncovered = sorted(n for n in names if Path(n).suffix.lower() in SOURCE_SUFFIXES and (after / n).is_file() and n not in covered_sources)
+    if uncovered:
+        gaps.append("no compilation database entry across targets: " + ", ".join(uncovered))
+
+    # Run shared target-independent checks ONCE on the current snapshot
+    shared_files = sorted(after / n for n in sorted(all_scope) if (after / n).is_file())
+    shared_logs = output / "current" / "logs"
+    shared_checks: list[CheckResult] = []
+    if policy_check.status != PASS or policy_check.issues or policy_check.metrics.get("mode") == "fail" or policy_check.metrics.get("explicitly_allowed"):
+        shared_checks.append(policy_check)
+    if config["format"]["enabled"] and not args.skip_format and shared_files:
+        shared_checks.append(run_clang_format(
+            shared_files, after, toolchain, config["format"], args.timeout, shared_logs, jobs=jobs,
+            suppressions=config["suppressions"], severity_overrides=config.get("severity_overrides", []),
+        ))
+    if config["cyclomatic"]["enabled"] and not args.skip_cyclomatic and shared_files:
+        base_shared = sorted(before / renames.get(n, n) for n in sorted(all_scope) if (before / renames.get(n, n)).is_file())
+        if base_shared:
+            all_before_checks.append(run_cyclomatic(
+                base_shared, before, toolchain, config["cyclomatic"], args.timeout, output / "baseline" / "logs",
+                suppressions=config["suppressions"], severity_overrides=config.get("severity_overrides", []),
+            ).to_dict())
+        shared_checks.append(run_cyclomatic(
+            shared_files, after, toolchain, config["cyclomatic"], args.timeout, shared_logs,
+            suppressions=config["suppressions"], severity_overrides=config.get("severity_overrides", []),
+        ))
+    if not policy_blocked:
+        for spec in config["commands"]:
+            if spec["kind"] == "project_rule":
+                shared_checks.append(run_project_command(spec, after, output / "current", toolchain, args.timeout, shared_files, config["suppressions"], config.get("severity_overrides", [])))
+        if args.profile == "full":
+            full_cmds = [spec for spec in config["commands"] if spec["kind"] != "project_rule"]
+            for spec in full_cmds:
+                shared_checks.append(run_project_command(spec, after, output / "current", toolchain, args.timeout))
+            if not any(spec["kind"] == "test" for spec in full_cmds):
+                shared_checks.append(CheckResult("project-tests", "correctness", SKIP, required=True, reason="no test commands configured"))
+            if config["coverage"]:
+                shared_checks.append(run_coverage(
+                    config["coverage"], after, output / "current", toolchain, args.timeout,
+                    changed_files=changed_list, exclude_directories=config.get("exclude_directories", []),
+                ))
+            else:
+                shared_checks.append(CheckResult("llvm-cov", "sufficiency", SKIP, required=True, reason="coverage not configured"))
+        if isinstance(config.get("stack_usage"), dict) and config["stack_usage"].get("enabled"):
+            shared_checks.append(run_stack_usage(
+                config["stack_usage"], after, output_dir=output / "current", suppressions=config["suppressions"],
+                severity_overrides=config.get("severity_overrides", []),
+            ))
+        for target in targets:
+            if isinstance(target.stack_usage, dict) and target.stack_usage.get("enabled"):
+                shared_checks.append(run_stack_usage(
+                    target.stack_usage, after, output_dir=output / "current", suppressions=config["suppressions"],
+                    severity_overrides=config.get("severity_overrides", []),
+                    check_id=f"stack-usage@{target.id}", target_id=target.id,
+                ))
+
+    # Requirements & acceptance parity with single-target full mode
+    requirements_out = []
+    if config.get("requirements"):
+        by_id = {c["id"]: c["status"] for c in all_after_checks}
+        by_id.update({c.id: c.status for c in shared_checks})
+        req_gaps = []
+        for req in config["requirements"]:
+            ident = req.get("id", "requirement")
+            cmd_ids = req.get("tests", [])
+            statuses = {t: by_id.get(t, "MISSING") for t in cmd_ids}
+            if not cmd_ids:
+                req_gaps.append(f"{ident}: no test or manual evidence declared")
+            req_gaps.extend(f"{ident}: {t}={st}" for t, st in statuses.items() if st != PASS)
+            if req.get("manual"):
+                req_gaps.append(f"{ident}: manual/target verification remains: {req['manual']}")
+            requirements_out.append({**req, "evidence_status": statuses})
+        shared_checks.append(CheckResult("requirements", "sufficiency", PASS, required=False, gaps=req_gaps))
+    if args.profile == "full" and not requirements_out:
+        shared_checks.append(CheckResult("acceptance", "sufficiency", PASS, required=False, gaps=["no acceptance requirements declared; business correctness is not established"]))
+
+    all_after_checks.extend(chk.to_dict() for chk in shared_checks)
+    if input_digest(digest) != digest:
+        gaps.append("compilation database, response file or external dependency changed during verification")
+    if any(file_digest(tree / name) != file_hash for label, tree in (("baseline", before), ("current", after)) for name, file_hash in manifests[label].items()):
+        gaps.append("a verification command modified snapshot inputs")
+    gaps.extend(verify_origin(root, identity, manifests["current"], args.git_staged, args.timeout))
+
+    def _build_doc(tree_root, report_file, check_dicts, req_items=()):
+        doc = {
+            "schema_version": 1,
+            "profile": args.profile,
+            "project_root": str(tree_root),
+            "tool_platform": toolchain.platform,
+            "tool_root": str(toolchain.root),
+            "config_sources": sources,
+            "targets": ran_targets or target_ids,
+            "selected_files": sorted(all_scope),
+            "report_path": str(report_file),
+            "checks": check_dicts,
+            "requirements": list(req_items),
+        }
+        if any(c["status"] == FAIL for c in check_dicts):
+            st = FAIL
+        elif any(c["status"] == ERROR for c in check_dicts):
+            st = ERROR
+        elif any(c["status"] == SKIP and c.get("required") for c in check_dicts):
+            st = "INCOMPLETE"
+        else:
+            st = PASS
+        comp = not any(c["status"] == ERROR or (c.get("required") and c["status"] == SKIP) for c in check_dicts)
+        doc["summary"] = {
+            "status": st, "complete": comp,
+            "files": len({f for c in check_dicts for f in c.get("files", [])}),
+            "checks": len(check_dicts),
+            "issues": sum(len(c.get("issues", [])) for c in check_dicts),
+            "errors": sum(i["severity"] == "error" for c in check_dicts for i in c.get("issues", [])),
+            "warnings": sum(i["severity"] == "warning" for c in check_dicts for i in c.get("issues", [])),
+            "gaps": sum(len(c.get("gaps", [])) for c in check_dicts),
+            "skipped": sum(c["status"] == SKIP for c in check_dicts),
+            "suppressed": sum(len((c.get("metrics") or {}).get("suppressed", [])) for c in check_dicts),
+        }
+        report_file.parent.mkdir(parents=True, exist_ok=True)
+        report_file.write_text(dump_report_json(doc), encoding="utf-8")
+        return doc
+
+    baseline = _build_doc(before, output / "baseline" / "report.json", all_before_checks)
+    current = _build_doc(after, output / "current" / "report.json", all_after_checks, req_items=requirements_out)
+    gate = compare_reports(baseline, current, before, after, renames, gaps)
+    gate["targets"] = ran_targets or target_ids
+    if advisory:
+        gate["advisory_non_source_changes"] = advisory
+    if any_cached:
+        gate["baseline_cached"] = True
+    manifest_path = output / "snapshots.json"
+    manifest_path.write_text(json.dumps(manifests, ensure_ascii=False, indent=2), encoding="utf-8")
+    identity["source_manifest"] = str(manifest_path)
+    identity["source_digest"] = hashlib.sha256(json.dumps(manifests, sort_keys=True).encode()).hexdigest()
+    identity["compilation_digest"] = digest
+    return {
+        **current,
+        "project_root": str(root),
+        "report_path": str(output / "report.json"),
+        "gate": {**gate, **identity, "scope": sorted(all_scope), "baseline_report": baseline["report_path"], "current_report": current["report_path"]},
+    }
+
+
 def run_incremental(args, root, toolchain, output, load_config, scan):
+    if getattr(args, "policy_base", None):
+        raise ValueError("--policy-base cannot be combined with incremental Git selectors; use --baseline <ref>")
     if args.profile == "fuzz":
         raise ValueError("incremental gates apply to static analysis; run fuzz verification separately")
     if output.is_relative_to(root):
@@ -212,13 +573,24 @@ def run_incremental(args, root, toolchain, output, load_config, scan):
         jobs = min(4, os.cpu_count() or 1)
     driver_cache = {}
     with tempfile.TemporaryDirectory(prefix="snapshots-", dir=output) as temporary:
-        before, after, names, renames, identity, config, sources, gaps, advisory = snapshot_scope(args, root, Path(temporary), load_config)
+        before, after, names, renames, identity, config, sources, gaps, advisory, policy_check, changed_set = snapshot_scope(args, root, Path(temporary), load_config)
+        if policy_check.status in (FAIL, ERROR):
+            return _short_circuit_policy_document(
+                args, root, toolchain, output, before, after, names, renames, identity, sources, gaps, advisory, policy_check,
+            )
+        targets = resolve_targets(root, config, args.compdb, getattr(args, "target", ()), output)
+        if len(targets) > 1 or (len(targets) == 1 and not targets[0].is_implicit_default):
+            return _run_multi_target_incremental(
+                args, root, toolchain, output, before, after, names, renames, identity, config, sources, gaps, advisory, policy_check, changed_set, targets, scan, jobs, driver_cache,
+            )
+
         databases, configs, digest = prepare_context(args, root, before, after, config, output, renames)
         if not args.skip_cppcheck and not getattr(args, "no_misra_c2012", False) and (args.misra_c2012 or config["static"].get("misra_c2012")):
             digest.update(input_digest([misra_rule_texts()]))
         digest.update(input_digest(Path(source) for source in sources))
         gaps.extend(expand_headers(names, root, before, after, databases, configs, toolchain, output, args.timeout, digest, jobs=jobs, driver_cache=driver_cache))
         manifests = {"baseline": snapshot_manifest(before), "current": snapshot_manifest(after)}
+        changed_list = _coverage_changed_sources(changed_set, names, renames, before, after)
         current_args = copy.copy(args)
         current_args.header_filter = args.header_filter if args.header_filter is not None else ".*"
         current_args.jobs = jobs
@@ -226,6 +598,11 @@ def run_incremental(args, root, toolchain, output, load_config, scan):
         baseline_args = copy.copy(current_args)
         baseline_args.profile = "quick"
         configs[0]["commands"] = []
+        configs[0]["stack_usage"] = {"enabled": False}
+        if policy_check.status in (FAIL, ERROR):
+            configs[1]["commands"] = []
+            configs[1]["coverage"] = None
+            configs[1]["stack_usage"] = {"enabled": False}
 
         cache_allowed = (
             not getattr(args, "no_cache", False)
@@ -244,7 +621,7 @@ def run_incremental(args, root, toolchain, output, load_config, scan):
             try:
                 compdb_src = locate_compdb(root, args.compdb, config["static"])
                 key = _baseline_cache_key(baseline_args, toolchain, identity, baseline_names, before, after, databases[0], configs[0], digest, compdb_src)
-                cache_dir = cache_directory() / "baseline-v1"
+                cache_dir = cache_directory() / "baseline-v2"
                 cache_path = cache_dir / f"{key}.json"
                 if cache_path.is_file():
                     baseline = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -264,7 +641,11 @@ def run_incremental(args, root, toolchain, output, load_config, scan):
             baseline = scan(baseline_args, before, toolchain, configs[0], files, databases[0], output / "baseline", sources)
 
         current_files = sorted(after / name for name in names if (after / name).is_file())
-        current = scan(current_args, after, toolchain, configs[1], current_files, databases[1], output / "current", sources)
+        if isinstance(scan, types.FunctionType) and scan.__module__.endswith("cverify.cli") and scan.__name__ == "project_report":
+            current = scan(current_args, after, toolchain, configs[1], current_files, databases[1], output / "current", sources, changed_files=changed_list)
+        else:
+            current = scan(current_args, after, toolchain, configs[1], current_files, databases[1], output / "current", sources)
+        _attach_policy_check(current, policy_check)
 
         if input_digest(digest) != digest:
             gaps.append("compilation database, response file or external dependency changed during verification")

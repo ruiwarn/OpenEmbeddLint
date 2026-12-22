@@ -31,6 +31,25 @@
   "exclude_directories": [
     ".git/"
   ],
+  "policy_guard": {
+    "mode": "report",
+    "protected_files": [],
+    "check_inline_suppressions": true
+  },
+  "compiler_diagnostics": {
+    "mode": "auto",
+    "packed_escape": true
+  },
+  "stack_usage": {
+    "enabled": false,
+    "required": true,
+    "files": [],
+    "warn_frame_bytes": 512,
+    "max_frame_bytes": 1024,
+    "disallow_dynamic_stack": true,
+    "exclude_functions": []
+  },
+  "targets": [],
   "commands": [],
   "severity_overrides": [
     {

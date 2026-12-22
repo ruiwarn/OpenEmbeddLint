@@ -125,6 +125,31 @@ class Toolchain:
             return resolved
         return None
 
+    def find_library(self, patterns: Sequence[str], *, exclude_prefixes: Sequence[str] = ()) -> Path | None:
+        directories = ("Library/bin", "bin", "lib", "host/bin") if self.is_windows else ("lib", "lib64", "bin")
+        for directory in directories:
+            base = self.root / directory
+            if not base.is_dir():
+                continue
+            for pattern in patterns:
+                for candidate in sorted(base.glob(pattern)):
+                    if not candidate.is_file():
+                        continue
+                    if any(candidate.name.lower().startswith(pref.lower()) for pref in exclude_prefixes):
+                        continue
+                    resolved = candidate.resolve()
+                    if not resolved.is_relative_to(self.root):
+                        raise ToolUnavailable(f"private library escapes its platform directory: {candidate}")
+                    return resolved
+        return None
+
+    def find_libclang(self) -> Path | None:
+        if self.is_windows:
+            return self.find_library(("libclang.dll", "libclang-*.dll"), exclude_prefixes=("libclang-cpp",))
+        if self.platform.startswith("macos-"):
+            return self.find_library(("libclang.dylib", "libclang.[0-9]*.dylib"), exclude_prefixes=("libclang-cpp",))
+        return self.find_library(("libclang.so", "libclang.so.*", "libclang-[0-9]*.so*"), exclude_prefixes=("libclang-cpp",))
+
     def require(self, name: str) -> Path:
         executable = self.find(name)
         if executable is None:

@@ -24,7 +24,7 @@ Requires Python 3.10+. Incremental gates also require Git. Install
 [pipx](https://pipx.pypa.io/stable/how-to/install-pipx.html), then:
 
 ```sh
-pipx install https://github.com/ruiwarn/OpenEmbeddLint/releases/download/v3.3.1/openembeddlint-3.3.1-py3-none-any.whl
+pipx install https://github.com/ruiwarn/OpenEmbeddLint/releases/download/v3.4.0/openembeddlint-3.4.0-py3-none-any.whl
 pipx ensurepath
 openembeddlint --version
 openembeddlint-tools install

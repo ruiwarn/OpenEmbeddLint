@@ -242,7 +242,12 @@ def compare_reports(before, after, before_root, after_root, renames=None, gaps=(
     missing = [*gaps, *execution_gaps(before, "baseline"), *execution_gaps(after, "current")]
     required_failures = []
     for check in after["checks"]:
-        if check["status"] == "FAIL" and (check.get("metrics", {}).get("kind") in {"build", "test", "fuzz", "project_rule"} or check["id"] in {"clang-format", "llvm-cov"}):
+        metrics = check.get("metrics") or {}
+        if check["status"] == "FAIL" and (
+            metrics.get("gate_mode") == "current"
+            or metrics.get("kind") in {"build", "test", "fuzz", "project_rule", "coverage"}
+            or check["id"] in {"clang-format", "llvm-cov", "policy-guard"}
+        ):
             required_failures.append(check["id"])
         elif check["status"] == "FAIL" and not any(i["severity"] == "error" for i in check.get("issues", [])):
             missing.append(check["id"] + ": failed without a structured error diagnostic")

@@ -178,7 +178,7 @@ def expand_response_arguments(arguments: Sequence[str], base_dir: Path, seen: fr
                 inputs[str(response)] = digest
         except OSError as error:
             raise ValueError(f"cannot read response file {response}: {error}") from error
-        nested = split_compiler_command(content)
+        nested = split_compiler_command(re.sub(r"[\r\n]+", " ", content))
         expanded.extend(expand_response_arguments(nested, response.parent, seen | {response}, inputs))
     return expanded
 

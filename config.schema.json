@@ -32,6 +32,42 @@
       }
     },
     "exclude_directories": {"type": "array", "items": {"type": "string"}},
+    "policy_guard": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {"enum": ["off", "report", "fail"]},
+        "protected_files": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "check_inline_suppressions": {"type": "boolean"}
+      }
+    },
+    "compiler_diagnostics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {"enum": ["off", "auto", "required"]},
+        "packed_escape": {"type": "boolean"},
+        "warning_flags": {"type": "array", "items": {"type": "string", "pattern": "^-W"}}
+      }
+    },
+    "stack_usage": {"$ref": "#/definitions/stack_usage"},
+    "targets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+$"},
+          "compile_commands": {"type": "string", "minLength": 1},
+          "output_glob": {"type": "string", "minLength": 1},
+          "include": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "exclude": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "extra_args": {"type": "array", "items": {"type": "string"}},
+          "stack_usage": {"$ref": "#/definitions/stack_usage"}
+        }
+      }
+    },
     "cyclomatic": {
       "type": "object",
       "additionalProperties": false,
@@ -98,7 +134,15 @@
         "binary": {"type": "string"},
         "profraw": {"type": "array", "minItems": 1, "items": {"type": "string"}},
         "profdata": {"type": "string"},
-        "sources": {"type": "array", "items": {"type": "string"}}
+        "sources": {"type": "array", "items": {"type": "string"}},
+        "thresholds": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "all": {"$ref": "#/definitions/coverage_limits"},
+            "changed_files": {"$ref": "#/definitions/coverage_limits"}
+          }
+        }
       }
     },
     "fuzz": {"$ref": "#/definitions/commands"},
@@ -118,6 +162,53 @@
     }
   },
   "definitions": {
+    "coverage_limits": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "lines": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+        "branches": {"type": ["number", "null"], "minimum": 0, "maximum": 100}
+      }
+    },
+    "stack_usage": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "required": {"type": "boolean"},
+        "files": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "su_globs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "warn_frame_bytes": {"type": "integer", "minimum": 1},
+        "max_frame_bytes": {"type": "integer", "minimum": 1},
+        "disallow_dynamic_stack": {"type": "boolean"},
+        "exclude_functions": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "callgraph": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["file", "roots"],
+          "properties": {
+            "file": {"type": "string", "minLength": 1},
+            "format": {"enum": ["vcg", "json"]},
+            "require_complete_graph": {"type": "boolean"},
+            "roots": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "budget_bytes"],
+                "properties": {
+                  "name": {"type": "string", "minLength": 1},
+                  "budget_bytes": {"type": "integer", "minimum": 1},
+                  "reserve_bytes": {"type": "integer", "minimum": 0},
+                  "warn_pct": {"type": "number", "minimum": 1, "maximum": 100}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "commands": {
       "type": "array",
       "items": {

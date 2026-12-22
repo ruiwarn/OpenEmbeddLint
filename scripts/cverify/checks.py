@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import csv
 import fnmatch
+from fractions import Fraction
 import glob
 import json
 import re
@@ -44,7 +45,7 @@ from .execution import (
 
 DIAGNOSTIC = re.compile(
     r"^(?P<file>.*?):(?P<line>\d+):(?P<column>\d+):\s+"
-    r"(?P<severity>warning|error|note):\s+(?P<message>.*?)(?:\s+\[(?P<rule>[^\]]+)\])?$"
+    r"(?P<severity>warning|fatal error|error|note):\s+(?P<message>.*?)(?:\s+\[(?P<rule>[^\]]+)\])?$"
 )
 LOCATIONLESS_ERROR = re.compile(
     r"^(?:fatal\s+)?error:\s+(?P<message>.*?)(?:\s+\[(?P<rule>[^\]]+)\])?$"
@@ -215,11 +216,29 @@ def _parse_clang_tidy_records(output: str, root: Path, dimension: str) -> tuple[
             if records:
                 records[-1][0].notes.append({"file": relative(data["file"], root), "line": int(data["line"]), "column": int(data["column"]), "message": data["message"]})
             continue
-        raw_rules = [part.strip() for part in (data["rule"] or "").split(",") if part.strip() and part.strip() != "-warnings-as-errors"]
-        rule = raw_rules[0] if raw_rules else "clang-diagnostic"
+        is_fatal = data["severity"] == "fatal error"
+        if is_fatal:
+            data["severity"] = "error"
+        raw_parts = [part.strip() for part in (data["rule"] or "").split(",") if part.strip()]
+        raw_rules: list[str] = []
+        for part in raw_parts:
+            if part in ("-warnings-as-errors", "-Werror"):
+                continue
+            if part.startswith("-Werror="):
+                raw_rules.append("clang-diagnostic-" + part[len("-Werror="):])
+            elif part.startswith("-W") and not part.startswith("-Wno-"):
+                raw_rules.append("clang-diagnostic-" + part[2:])
+            else:
+                raw_rules.append(part)
+        if raw_rules:
+            rule = raw_rules[0]
+        elif data["severity"] == "error":
+            rule = "clang-diagnostic-error"
+        else:
+            rule = "clang-diagnostic"
         aliases = raw_rules or [rule]
         issue_dimension = dimension
-        if rule == "clang-tidy-config":
+        if rule == "clang-tidy-config" or is_fatal or rule == "clang-diagnostic-error":
             data["severity"] = "error"
             issue_dimension = "environment"
         elif rule.startswith("custom-"):
@@ -386,9 +405,35 @@ def _explicit_macro_names(arguments: Sequence[str], config_defines: Sequence[str
     return names
 
 
+def _cppcheck_extra_preprocessor_args(extra_args: Sequence[str], root: Path) -> list[str]:
+    """Forward safe preprocessor flags (-D/-U/-I) from target/static extra_args to Cppcheck."""
+    forwarded: list[str] = []
+    idx = 0
+    items = list(extra_args)
+    while idx < len(items):
+        arg = str(items[idx])
+        if arg in ("-D", "-U", "-I") and idx + 1 < len(items):
+            val = str(items[idx + 1])
+            if arg == "-I" and not Path(val).is_absolute():
+                val = str((root / val).resolve())
+            forwarded.append(f"{arg}{val}")
+            idx += 2
+            continue
+        if arg.startswith(("-D", "-U")) and len(arg) > 2:
+            forwarded.append(arg)
+        elif arg.startswith("-I") and len(arg) > 2:
+            val = arg[2:]
+            if not Path(val).is_absolute():
+                val = str((root / val).resolve())
+            forwarded.append(f"-I{val}")
+        idx += 1
+    return forwarded
+
+
 def cppcheck_context(compdb, config, root, logs):
     arguments = [f"-D{value}" for value in config.get("cppcheck_defines", [])]
     arguments.extend(f"-I{(root / value).resolve()}" for value in config.get("cppcheck_includes", []))
+    arguments.extend(_cppcheck_extra_preprocessor_args(config.get("extra_args", []), root))
     if compdb is None or not arguments:
         return compdb, arguments
     entries = compilation_entries(compdb)
@@ -606,6 +651,8 @@ def run_clang_tidy(
     jobs: int = 1,
     driver_cache: dict | None = None,
     severity_overrides: Sequence[dict] = (),
+    extra_args_before: Sequence[str] = (),
+    extra_args_after: Sequence[str] = (),
 ) -> CheckResult:
     check_id = "clang-tidy"
     try:
@@ -657,7 +704,14 @@ def run_clang_tidy(
                 result.metrics.setdefault("driver_queries", []).append(query)
         native_config = clang_tidy_config(file, root, toolchain.skill_dir)
         result.metrics.setdefault("config_files", {})[relative(file, root)] = str(native_config)
-        argv = [executable, "--experimental-custom-checks", f"--config-file={native_config}", *[f"--extra-arg={arg}" for arg in [*driver_args, *config.get("extra_args", [])]], file]
+        argv = [
+            executable,
+            "--experimental-custom-checks",
+            f"--config-file={native_config}",
+            *[f"--extra-arg-before={arg}" for arg in extra_args_before],
+            *[f"--extra-arg={arg}" for arg in [*driver_args, *config.get("extra_args", []), *extra_args_after]],
+            file,
+        ]
         if checks_override:
             argv.insert(1, f"--checks={checks_override}")
         if compdb:
@@ -979,7 +1033,104 @@ def run_project_command(
     return result
 
 
-def run_coverage(config: dict, root: Path, output_dir: Path, toolchain: Toolchain, timeout_s: float) -> CheckResult:
+DEFAULT_COVERAGE_THRESHOLDS = {
+    "all": {"lines": 75.0, "branches": 60.0},
+    "changed_files": {"lines": 80.0, "branches": 70.0},
+}
+
+
+def _aggregate_coverage(items: Sequence[dict]) -> dict[str, dict[str, float | int]]:
+    line_covered = sum(int(item["lines"].get("covered", 0)) for item in items)
+    line_count = sum(int(item["lines"].get("count", 0)) for item in items)
+    branch_covered = sum(int(item["branches"].get("covered", 0)) for item in items)
+    branch_count = sum(int(item["branches"].get("count", 0)) for item in items)
+    return {
+        "lines": {
+            "covered": line_covered,
+            "count": line_count,
+            "percent": round((line_covered / line_count) * 100.0, 2) if line_count else 0.0,
+        },
+        "branches": {
+            "covered": branch_covered,
+            "count": branch_count,
+            "percent": round((branch_covered / branch_count) * 100.0, 2) if branch_count else 0.0,
+        },
+    }
+
+
+def _merge_coverage_thresholds(raw: object) -> dict | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        return DEFAULT_COVERAGE_THRESHOLDS
+    merged: dict = {}
+    for scope in ("all", "changed_files"):
+        if scope not in raw:
+            merged[scope] = dict(DEFAULT_COVERAGE_THRESHOLDS[scope])
+        elif raw[scope] is None:
+            merged[scope] = None
+        else:
+            base = dict(DEFAULT_COVERAGE_THRESHOLDS[scope])
+            base.update(raw[scope])
+            merged[scope] = base
+    return merged
+
+
+def _check_coverage_threshold(
+    result: CheckResult,
+    scope_label: str,
+    agg: dict[str, dict[str, float | int]],
+    limits: dict | None,
+) -> None:
+    if not isinstance(limits, dict):
+        return
+    min_lines = limits.get("lines")
+    min_branches = limits.get("branches")
+    line_covered = int(agg["lines"]["covered"])
+    line_count = int(agg["lines"]["count"])
+    branch_covered = int(agg["branches"]["covered"])
+    branch_count = int(agg["branches"]["count"])
+    if min_lines is not None:
+        if line_count == 0:
+            result.gaps.append(f"{scope_label} coverage has 0 executable lines; line threshold {min_lines}% not verified")
+            result.status = ERROR
+            result.reason = result.reason or f"{scope_label} coverage has 0 executable lines"
+        elif Fraction(line_covered * 100, line_count) < Fraction(str(min_lines)):
+            result.issues.append(Issue(
+                rule=f"coverage-{scope_label}-lines",
+                severity="error",
+                dimension="sufficiency",
+                message=(
+                    f"{scope_label} line coverage {agg['lines']['percent']:.2f}% "
+                    f"({line_covered}/{line_count}) is below threshold {float(min_lines):.1f}%"
+                ),
+            ))
+    if min_branches is not None:
+        if branch_count == 0:
+            if line_count > 0:
+                result.metrics.setdefault("na_scopes", []).append(f"{scope_label}:branches")
+        elif Fraction(branch_covered * 100, branch_count) < Fraction(str(min_branches)):
+            result.issues.append(Issue(
+                rule=f"coverage-{scope_label}-branches",
+                severity="error",
+                dimension="sufficiency",
+                message=(
+                    f"{scope_label} branch coverage {agg['branches']['percent']:.2f}% "
+                    f"({branch_covered}/{branch_count}) is below threshold {float(min_branches):.1f}%"
+                ),
+            ))
+
+
+def run_coverage(
+    config: dict,
+    root: Path,
+    output_dir: Path,
+    toolchain: Toolchain,
+    timeout_s: float,
+    *,
+    changed_files: Sequence[str] = (),
+    exclude_directories: Sequence[str] = (),
+) -> CheckResult:
     required = config.get("required", True)
     check_id = config.get("id", "llvm-cov")
     try:
@@ -1029,18 +1180,34 @@ def run_coverage(config: dict, root: Path, output_dir: Path, toolchain: Toolchai
             log=show.log, reason=reason,
             gaps=[f"detailed llvm-cov show report unavailable: {reason}"],
         )
-    result = CheckResult(check_id, "sufficiency", PASS, required=required, tool=str(cov_tool), command=export.command, log=str(show_path), metrics={"profile": str(profdata), "export": str(export_path), "requested_sources": sources, "files": []})
+    result = CheckResult(
+        check_id, "sufficiency", PASS, required=required, tool=str(cov_tool), command=export.command, log=str(show_path),
+        metrics={"kind": "coverage", "gate_mode": "current", "profile": str(profdata), "export": str(export_path), "requested_sources": sources, "files": []},
+    )
+    exclude_patterns = [p.strip().replace("\\", "/").strip("/") for p in exclude_directories if p.strip() and p.strip("/") != ".git"]
     try:
         document = json.loads(export.stdout)
         data = document.get("data", [])
-        files = data[0].get("files", []) if data else []
-        if not files and data:
-            files = [{"filename": "totals", "summary": data[0].get("totals", {})}]
-        for file in files:
-            summary = file.get("summary", {})
+        raw_files = data[0].get("files", []) if data else []
+        if not raw_files and data:
+            raw_files = [{"filename": "totals", "summary": data[0].get("totals", {})}]
+        seen_files: set[str] = set()
+        for file_entry in raw_files:
+            summary = file_entry.get("summary", {})
             lines = summary.get("lines", {})
             branches = summary.get("branches", {})
-            item = {"file": relative(file.get("filename", "totals"), root), "lines": lines, "branches": branches}
+            rel_name = relative(file_entry.get("filename", "totals"), root).replace("\\", "/")
+            if rel_name in seen_files:
+                continue
+            if any(rel_name == pat or rel_name.startswith(pat + "/") for pat in exclude_patterns):
+                continue
+            seen_files.add(rel_name)
+            item = {"file": rel_name, "lines": lines, "branches": branches}
+            for name, values in (("line", lines), ("branch", branches)):
+                count = int(values.get("count", 0))
+                covered = int(values.get("covered", 0))
+                if count < 0 or covered < 0 or covered > count:
+                    raise ValueError(f"invalid {name} coverage counts ({covered}/{count}) for {rel_name}")
             result.metrics["files"].append(item)
             for name, values in (("line", lines), ("branch", branches)):
                 count = values.get("count", 0)
@@ -1049,4 +1216,32 @@ def run_coverage(config: dict, root: Path, output_dir: Path, toolchain: Toolchai
                     result.gaps.append(f"{item['file']}: {covered}/{count} {name}s covered; see {show_path}")
     except (ValueError, KeyError, IndexError, TypeError) as error:
         return unavailable(check_id, "sufficiency", required, f"cannot parse coverage JSON: {error}")
+
+    thresholds = _merge_coverage_thresholds(config["thresholds"]) if "thresholds" in config else DEFAULT_COVERAGE_THRESHOLDS
+    if thresholds is not None:
+        all_agg = _aggregate_coverage(result.metrics["files"])
+        result.metrics["totals"] = all_agg
+        _check_coverage_threshold(result, "all", all_agg, thresholds.get("all"))
+        if changed_files and thresholds.get("changed_files"):
+            expected_changed = sorted({
+                f.replace("\\", "/") for f in changed_files
+                if Path(f).suffix.lower() in SOURCE_SUFFIXES
+                and (root / f).is_file()
+                and not any(f.replace("\\", "/") == pat or f.replace("\\", "/").startswith(pat + "/") for pat in exclude_patterns)
+            })
+            if expected_changed:
+                exported_by_name = {item["file"]: item for item in result.metrics["files"]}
+                missing_changed = [f for f in expected_changed if f not in exported_by_name]
+                if missing_changed:
+                    msg = "changed source(s) missing from coverage report: " + ", ".join(missing_changed)
+                    result.gaps.append(msg)
+                    result.status = ERROR
+                    result.reason = result.reason or msg
+                changed_items = [exported_by_name[f] for f in expected_changed if f in exported_by_name]
+                if changed_items:
+                    changed_agg = _aggregate_coverage(changed_items)
+                    result.metrics["changed_totals"] = changed_agg
+                    _check_coverage_threshold(result, "changed_files", changed_agg, thresholds.get("changed_files"))
+        if result.status == PASS and result.issues:
+            result.status = FAIL
     return result

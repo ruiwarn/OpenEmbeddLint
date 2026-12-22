@@ -115,6 +115,8 @@ def compact_document(document: dict, limit: int = 5) -> dict:
                 item["matched_baseline"] = record["matched_baseline"]
             findings.append(item)
         compact_gate = {"counts": gate["counts"], "baseline_commit": gate["baseline_commit"], "snapshot": gate["snapshot"]}
+        if gate.get("targets"):
+            compact_gate["targets"] = gate["targets"]
         if gate["required_failures"]:
             compact_gate["required_failures"] = gate["required_failures"]
         if gate.get("baseline_cached"):
@@ -252,6 +254,8 @@ def render_text(document: dict, detail: bool, limit: int = 5) -> str:
             compact = compact_document(document, limit=limit)
             counts = {k: v for k, v in gate["counts"].items() if v}
             count_text = " ".join(f"{k}={v}" for k, v in counts.items()) or "clean"
+            if gate.get("targets"):
+                count_text = f"targets={len(gate['targets'])} " + count_text
             if compact.get("warnings"):
                 count_text += f" warnings={compact['warnings']}"
             if gate.get("baseline_cached"):

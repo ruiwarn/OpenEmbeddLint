@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import os
 import re
 import shutil
@@ -26,9 +27,20 @@ from .checks import (
     run_project_command,
 )
 from .compilation import HEADER_SUFFIXES, SOURCE_SUFFIXES, locate_compdb
-from .execution import ERROR, PASS, SKIP, CheckResult, ToolUnavailable, Toolchain, run_process
+from .compiler import (
+    default_compiler_severity_overrides,
+    run_packed_escape_check,
+    run_strict_clang_syntax,
+    strict_clang_extra_args,
+    strict_clang_tidy_check_globs,
+)
+from .execution import ERROR, FAIL, PASS, SKIP, CheckResult, ToolUnavailable, Toolchain, run_process
+from .policy import evaluate_policy_guard, parse_json_strict
 from .report import SCHEMA_VERSION, dump_report_json, exit_code, full_document, render
+from .stack import run_stack_usage
+from .targets import TargetSpec, discover_project, files_for_target, resolve_targets
 from .incremental.runner import run_incremental
+from .incremental.snapshots import checkout_tree, git
 
 
 SKILL_DIR = Path(__file__).resolve().parents[2]
@@ -54,6 +66,13 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--allow-empty", action="store_true", help="allow a valid empty pre-commit selection")
     result.add_argument("--config", help="project configuration; defaults to <root>/.c-verify.json")
     result.add_argument("-p", "--compdb", help="compile_commands.json or its directory; overrides project configuration")
+    result.add_argument("--target", action="append", default=[], help="select declared target id(s); repeatable")
+    result.add_argument("--discover", action="store_true", help="inspect project compile databases and emit a portable .c-verify.json draft")
+    result.add_argument("--strict-clang", action="store_true", help="require strict Clang frontend diagnostics and libclang packed-member escape checks")
+    policy_group = result.add_mutually_exclusive_group()
+    policy_group.add_argument("--fail-on-policy-change", action="store_true", help="fail when protected policy files or inline suppressions change")
+    policy_group.add_argument("--allow-policy-change", action="store_true", help="explicitly allow policy file changes for this run")
+    result.add_argument("--policy-base", help="compare protected policy files against this Git ref outside incremental mode")
     result.add_argument("--profile", choices=("quick", "full", "fuzz"), default="quick")
     result.add_argument("--format", choices=("json", "text", "markdown"), default="json")
     result.add_argument("--detail", action="store_true", help="include every diagnostic, command, version and artifact")
@@ -152,8 +171,12 @@ def validate_schema(value, schema: dict, path: str, root: dict) -> None:
         if "pattern" in schema and re.search(schema["pattern"], value) is None:
             raise CLIError(f"config error at {path}: {value!r} does not match {schema['pattern']}")
     if _schema_type(value, "number"):
+        if not math.isfinite(value):
+            raise CLIError(f"config error at {path}: non-finite number {value!r}")
         if "minimum" in schema and value < schema["minimum"]:
             raise CLIError(f"config error at {path}: expected >= {schema['minimum']}, got {value}")
+        if "maximum" in schema and value > schema["maximum"]:
+            raise CLIError(f"config error at {path}: expected <= {schema['maximum']}, got {value}")
         if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
             raise CLIError(f"config error at {path}: expected > {schema['exclusiveMinimum']}, got {value}")
 
@@ -161,7 +184,7 @@ def validate_schema(value, schema: dict, path: str, root: dict) -> None:
 def load_config(root: Path, explicit: str | None) -> tuple[dict, list[str]]:
     default_path = SKILL_DIR / "defaults" / "config.json"
     try:
-        config = json.loads(default_path.read_text(encoding="utf-8"))
+        config = parse_json_strict(default_path.read_text(encoding="utf-8"), str(default_path))
     except (OSError, ValueError) as error:
         raise CLIError(f"cannot load generic defaults: {error}") from error
     sources = [str(default_path)]
@@ -180,7 +203,7 @@ def load_config(root: Path, explicit: str | None) -> tuple[dict, list[str]]:
     combined_severity_overrides = list(config.get("severity_overrides", []))
     for path in config_paths:
         try:
-            override = json.loads(path.read_text(encoding="utf-8"))
+            override = parse_json_strict(path.read_text(encoding="utf-8"), str(path))
         except (OSError, ValueError) as error:
             raise CLIError(f"cannot load project config {path}: {error}") from error
         if not isinstance(override, dict) or override.get("schema_version") != 2:
@@ -317,6 +340,36 @@ def doctor(toolchain: Toolchain, output_dir: Path) -> list[CheckResult]:
             reason=process.start_error or (process.stderr.strip() if status == ERROR else None),
             metrics={"version": (process.stdout + process.stderr).splitlines()[0] if (process.stdout + process.stderr).splitlines() else ""},
         ))
+    try:
+        libclang = toolchain.find_libclang()
+        if libclang is None:
+            results.append(CheckResult("tool:libclang", "environment", ERROR, reason=f"private libclang library missing under {toolchain.root}"))
+        else:
+            probe = run_process(
+                [Path(sys.executable), "-I", "-c", (
+                    "import ctypes, sys\n"
+                    "lib = ctypes.CDLL(sys.argv[1])\n"
+                    "class S(ctypes.Structure):\n"
+                    "    _fields_ = [('d', ctypes.c_void_p), ('f', ctypes.c_uint)]\n"
+                    "lib.clang_getClangVersion.restype = S\n"
+                    "lib.clang_getCString.argtypes = [S]\n"
+                    "lib.clang_getCString.restype = ctypes.c_char_p\n"
+                    "lib.clang_disposeString.argtypes = [S]\n"
+                    "s = lib.clang_getClangVersion()\n"
+                    "print(lib.clang_getCString(s).decode('utf-8', 'replace'))\n"
+                    "lib.clang_disposeString(s)\n"
+                ), str(libclang)],
+                cwd=output_dir, timeout_s=20, log_path=output_dir / "logs" / "doctor-libclang.log", extra_env=toolchain.environment(),
+            )
+            ok = probe.exit_code == 0 and not probe.start_error and not probe.timed_out and bool(probe.stdout.strip())
+            results.append(CheckResult(
+                "tool:libclang", "environment", PASS if ok else ERROR, tool=str(libclang),
+                exit_code=probe.exit_code, duration_s=probe.duration_s, log=probe.log,
+                reason=None if ok else (probe.start_error or probe.stderr.strip() or "libclang C API probe failed"),
+                metrics={"library": str(libclang), "version": probe.stdout.strip()},
+            ))
+    except ToolUnavailable as error:
+        results.append(CheckResult("tool:libclang", "environment", ERROR, reason=str(error)))
     return results
 
 
@@ -339,7 +392,92 @@ def requirement_evidence(config: dict, checks: list[CheckResult]) -> tuple[Check
     return CheckResult("requirements", "sufficiency", PASS, required=False, gaps=gaps), evidence
 
 
-def execute_checks(args: argparse.Namespace, root: Path, toolchain: Toolchain, config: dict, files: list[Path], compdb: Path | None, output_dir: Path) -> list[CheckResult]:
+def _tag_check_for_target(check: CheckResult, target_id: str) -> CheckResult:
+    check.id = f"{check.id}@{target_id}"
+    check.metrics["target"] = target_id
+    return check
+
+
+def _run_target_static_checks(
+    args: argparse.Namespace,
+    root: Path,
+    toolchain: Toolchain,
+    config: dict,
+    files: list[Path],
+    compdb: Path | None,
+    logs: Path,
+    jobs: int,
+    driver_cache: dict,
+    *,
+    target: TargetSpec | None = None,
+) -> list[CheckResult]:
+    checks: list[CheckResult] = []
+    exclude_dirs = config.get("exclude_directories", [])
+    severity_overrides = config.get("severity_overrides", [])
+    strict_clang = bool(getattr(args, "strict_clang", False))
+    comp_diag_cfg = config.get("compiler_diagnostics") or {}
+    strict_required = strict_clang or comp_diag_cfg.get("mode") == "required"
+    static_cfg = copy.deepcopy(config["static"])
+    if target and target.extra_args:
+        static_cfg["extra_args"] = [*static_cfg.get("extra_args", []), *target.extra_args]
+    tidy_warn_flags = strict_clang_extra_args(config, force=strict_required)
+    tidy_extra_before = [] if strict_required else tidy_warn_flags
+    tidy_extra_after = tidy_warn_flags if strict_required else []
+    tidy_overrides = [*default_compiler_severity_overrides(config, force=strict_required), *severity_overrides]
+    diag_checks = strict_clang_tidy_check_globs(config, force=strict_required)
+    effective_checks = args.checks
+    if diag_checks and not (args.checks and args.checks.strip().startswith("-*")):
+        diag_clause = ",".join(diag_checks)
+        effective_checks = f"{args.checks},{diag_clause}" if args.checks else diag_clause
+
+    if args.skip_cppcheck:
+        checks.append(CheckResult("cppcheck", "correctness", SKIP, required=False, reason="skipped by command line"))
+    else:
+        checks.append(run_cppcheck(
+            files, root, toolchain, static_cfg, args.timeout, logs, True, compdb, config["suppressions"],
+            exclude_directories=exclude_dirs, jobs=jobs, driver_cache=driver_cache,
+            severity_overrides=severity_overrides,
+        ))
+    tidy_required = args.profile == "full" or compdb is not None or any(clang_tidy_config(file, root, SKILL_DIR).is_relative_to(root) for file in files)
+    if args.skip_clang_tidy:
+        checks.append(CheckResult("clang-tidy", "correctness", SKIP, required=False, reason="skipped by command line"))
+        if strict_required:
+            checks.append(run_strict_clang_syntax(
+                files, root, toolchain, {**config, "static": static_cfg}, args.timeout, logs, compdb,
+                config["suppressions"], severity_overrides, exclude_directories=exclude_dirs,
+                jobs=jobs, driver_cache=driver_cache,
+            ))
+    else:
+        checks.append(run_clang_tidy(
+            files, root, toolchain, static_cfg, args.timeout, logs, tidy_required, compdb, config["suppressions"], effective_checks, args.header_filter,
+            exclude_directories=exclude_dirs, jobs=jobs, driver_cache=driver_cache,
+            severity_overrides=tidy_overrides, extra_args_before=tidy_extra_before, extra_args_after=tidy_extra_after,
+        ))
+    if not args.skip_clang_tidy or strict_required:
+        packed_res = run_packed_escape_check(
+            files, root, toolchain, {**config, "static": static_cfg}, args.timeout, logs, compdb,
+            config["suppressions"], severity_overrides, exclude_directories=exclude_dirs,
+            jobs=jobs, driver_cache=driver_cache, force_required=strict_required,
+        )
+        if packed_res.status != SKIP or strict_required:
+            checks.append(packed_res)
+    if target is not None:
+        return [_tag_check_for_target(c, target.id) for c in checks]
+    return checks
+
+
+def execute_checks(
+    args: argparse.Namespace,
+    root: Path,
+    toolchain: Toolchain,
+    config: dict,
+    files: list[Path],
+    compdb: Path | None,
+    output_dir: Path,
+    *,
+    targets: Sequence[TargetSpec] | None = None,
+    changed_files: Sequence[str] = (),
+) -> list[CheckResult]:
     logs = output_dir / "logs"
     checks: list[CheckResult] = []
     jobs = getattr(args, "jobs", None)
@@ -353,22 +491,32 @@ def execute_checks(args: argparse.Namespace, root: Path, toolchain: Toolchain, c
     if args.profile != "fuzz" and not files:
         checks.append(CheckResult("source-scope", "environment", SKIP, required=False, reason="no selected files exist in this snapshot"))
     if args.profile != "fuzz" and files:
-        if args.skip_cppcheck:
-            checks.append(CheckResult("cppcheck", "correctness", SKIP, required=False, reason="skipped by command line"))
+        active_targets = list(targets) if targets else []
+        if len(active_targets) > 1 or (len(active_targets) == 1 and not active_targets[0].is_implicit_default):
+            covered_sources: set[Path] = set()
+            for target in active_targets:
+                t_files = files_for_target(files, root, target)
+                if not t_files:
+                    continue
+                covered_sources.update(f.resolve() for f in t_files if f.suffix.lower() in SOURCE_SUFFIXES)
+                checks.extend(_run_target_static_checks(
+                    args, root, toolchain, config, t_files, target.compdb,
+                    logs / f"target-{target.id}", jobs, driver_cache, target=target,
+                ))
+            uncovered = [
+                f.resolve().relative_to(root.resolve()).as_posix()
+                for f in files
+                if f.suffix.lower() in SOURCE_SUFFIXES and f.resolve() not in covered_sources
+            ]
+            if uncovered:
+                checks.append(CheckResult(
+                    "target-scope", "environment", ERROR, required=True,
+                    reason="selected source(s) not covered by any target compilation database: " + ", ".join(uncovered),
+                ))
         else:
-            checks.append(run_cppcheck(
-                files, root, toolchain, config["static"], args.timeout, logs, True, compdb, config["suppressions"],
-                exclude_directories=exclude_dirs, jobs=jobs, driver_cache=driver_cache,
-                severity_overrides=severity_overrides,
-            ))
-        tidy_required = args.profile == "full" or compdb is not None or any(clang_tidy_config(file, root, SKILL_DIR).is_relative_to(root) for file in files)
-        if args.skip_clang_tidy:
-            checks.append(CheckResult("clang-tidy", "correctness", SKIP, required=False, reason="skipped by command line"))
-        else:
-            checks.append(run_clang_tidy(
-                files, root, toolchain, config["static"], args.timeout, logs, tidy_required, compdb, config["suppressions"], args.checks, args.header_filter,
-                exclude_directories=exclude_dirs, jobs=jobs, driver_cache=driver_cache,
-                severity_overrides=severity_overrides,
+            single_db = active_targets[0].compdb if active_targets else compdb
+            checks.extend(_run_target_static_checks(
+                args, root, toolchain, config, files, single_db, logs, jobs, driver_cache,
             ))
         if config["format"]["enabled"] and not args.skip_format:
             checks.append(run_clang_format(
@@ -391,9 +539,26 @@ def execute_checks(args: argparse.Namespace, root: Path, toolchain: Toolchain, c
         if not any(spec["kind"] == "test" for spec in commands):
             checks.append(CheckResult("project-tests", "correctness", SKIP, required=True, reason="no test commands configured"))
         if config["coverage"]:
-            checks.append(run_coverage(config["coverage"], root, output_dir, toolchain, args.timeout))
+            checks.append(run_coverage(
+                config["coverage"], root, output_dir, toolchain, args.timeout,
+                changed_files=changed_files, exclude_directories=exclude_dirs,
+            ))
         else:
             checks.append(CheckResult("llvm-cov", "sufficiency", SKIP, required=True, reason="coverage not configured"))
+    if args.profile != "fuzz":
+        active_targets = list(targets) if targets else []
+        for target in active_targets:
+            if isinstance(target.stack_usage, dict) and target.stack_usage.get("enabled"):
+                checks.append(run_stack_usage(
+                    target.stack_usage, root, output_dir=output_dir, suppressions=config["suppressions"],
+                    severity_overrides=severity_overrides,
+                    check_id=f"stack-usage@{target.id}", target_id=target.id,
+                ))
+        if isinstance(config.get("stack_usage"), dict) and config["stack_usage"].get("enabled"):
+            checks.append(run_stack_usage(
+                config["stack_usage"], root, output_dir=output_dir, suppressions=config["suppressions"],
+                severity_overrides=severity_overrides,
+            ))
     if args.profile == "fuzz":
         if config["fuzz"]:
             checks.extend(run_project_command(spec, root, output_dir, toolchain, args.timeout) for spec in config["fuzz"])
@@ -402,7 +567,10 @@ def execute_checks(args: argparse.Namespace, root: Path, toolchain: Toolchain, c
     return checks
 
 
-def project_report(args, root, toolchain, config, files, compdb, output_dir, sources):
+def project_report(
+    args, root, toolchain, config, files, compdb, output_dir, sources,
+    *, targets: Sequence[TargetSpec] | None = None, changed_files: Sequence[str] = (),
+):
     if args.misra_c2012 and args.profile == "fuzz":
         raise CLIError("MISRA-C:2012 is a quick/full check; run fuzz verification separately")
     if args.misra_c2012 and args.skip_cppcheck:
@@ -411,7 +579,32 @@ def project_report(args, root, toolchain, config, files, compdb, output_dir, sou
         config = merge(config, {"static": {"misra_c2012": True}})
     elif getattr(args, "no_misra_c2012", False):
         config = merge(config, {"static": {"misra_c2012": False}})
-    checks = execute_checks(args, root, toolchain, config, files, compdb, output_dir)
+    policy_base = getattr(args, "policy_base", None)
+    is_incremental = bool(args.baseline or args.git_staged or args.git_modified or args.git_all)
+    if policy_base and is_incremental:
+        raise CLIError("--policy-base cannot be combined with incremental Git selectors; use --baseline <ref>")
+    if getattr(args, "fail_on_policy_change", False) and not is_incremental and not policy_base:
+        raise CLIError("--fail-on-policy-change outside incremental mode requires --policy-base <ref>")
+    policy_check = None
+    if policy_base and not is_incremental:
+        with tempfile.TemporaryDirectory(prefix="policy-base-", dir=output_dir) as tmpdir:
+            base_tree = Path(tmpdir) / "before"
+            base_sha = git(root, "rev-parse", "--verify", "--end-of-options", policy_base + "^{commit}", timeout=args.timeout).decode().strip()
+            checkout_tree(root, base_tree, Path(tmpdir) / "base.index", ref=base_sha, timeout=args.timeout)
+            rel_files = [path.relative_to(root).as_posix() for path in files]
+            policy_check = evaluate_policy_guard(
+                base_tree, root, rel_files, {}, config,
+                cli_fail=bool(getattr(args, "fail_on_policy_change", False)),
+                cli_allow=bool(getattr(args, "allow_policy_change", False)),
+                explicit_config=args.config,
+            )
+    if policy_check is not None and policy_check.status in (FAIL, ERROR):
+        # Short-circuit before running candidate project commands, coverage, stack, or fuzz
+        checks = [policy_check]
+    else:
+        checks = execute_checks(args, root, toolchain, config, files, compdb, output_dir, targets=targets, changed_files=changed_files)
+        if policy_check is not None:
+            checks.insert(0, policy_check)
     requirement_check, requirements = requirement_evidence(config, checks)
     if requirement_check:
         checks.append(requirement_check)
@@ -432,6 +625,8 @@ def project_report(args, root, toolchain, config, files, compdb, output_dir, sou
         "selected_files": [path.relative_to(root).as_posix() for path in files],
         "report_path": str(output_dir / "report.json"),
     }
+    if targets and (len(targets) > 1 or not targets[0].is_implicit_default):
+        context["targets"] = [t.id for t in targets]
     document = full_document(context, checks, requirements)
     output_dir.mkdir(parents=True, exist_ok=True)
     Path(document["report_path"]).write_text(dump_report_json(document), encoding="utf-8")
@@ -452,6 +647,12 @@ def run(args: argparse.Namespace) -> tuple[dict, int]:
             raise CLIError("--project-root is required")
         if not root.is_dir():
             raise CLIError(f"project root is not a directory: {root}")
+    if getattr(args, "discover", False):
+        if root is None:
+            raise CLIError("--project-root is required")
+        if not root.is_dir():
+            raise CLIError(f"project root is not a directory: {root}")
+        return discover_project(root), 0
     output_dir = make_output_dir(args.output_dir, root)
     toolchain = Toolchain(SKILL_DIR)
     if args.doctor:
@@ -487,8 +688,9 @@ def run(args: argparse.Namespace) -> tuple[dict, int]:
         else:
             config, sources = load_config(root, args.config)
             files = select_files(args, root, config)
-            compdb = locate_compdb(root, args.compdb, config["static"])
-            document = project_report(args, root, toolchain, config, files, compdb, output_dir, sources)
+            targets = resolve_targets(root, config, args.compdb, getattr(args, "target", ()), output_dir)
+            primary_db = targets[0].compdb if len(targets) == 1 else None
+            document = project_report(args, root, toolchain, config, files, primary_db, output_dir, sources, targets=targets)
     report_path = Path(document["report_path"])
     report_path.write_text(dump_report_json(document), encoding="utf-8")
     return document, exit_code(document.get("gate", document["summary"]))
@@ -510,7 +712,27 @@ def main(argv: list[str] | None = None) -> int:
         return status
     if not args.quiet:
         if "checks" not in document:
-            print(json.dumps(document, ensure_ascii=False, indent=2 if args.detail else None, separators=None if args.detail else (",", ":")))
+            if getattr(args, "discover", False) and args.format == "text":
+                lines = [f"Discover | root={document['project_root']}"]
+                if document.get("existing_policies"):
+                    lines.append("policies: " + ", ".join(document["existing_policies"][:5]))
+                dbs = document.get("compile_databases", [])
+                shown_dbs = dbs if args.detail else dbs[:3]
+                for db in shown_dbs:
+                    if db.get("valid"):
+                        grps = ", ".join(f"{g['id']}({g['entries']})" for g in db.get("detected_groups", []))
+                        lines.append(f"compdb: {db['path']} ({db['entries']} entries, mixed={db['mixed_targets']}) -> {grps}")
+                    else:
+                        lines.append(f"compdb: {db['path']} (invalid: {db.get('error')})")
+                if not args.detail and len(dbs) > 3:
+                    lines.append(f"compdb_omitted: {len(dbs) - 3} (pass --detail to list all)")
+                if document.get("stack_usage_files"):
+                    lines.append("stack_usage (.su): " + ", ".join(f"{k}:{v}" for k, v in document["stack_usage_files"].items()))
+                lines.append("suggested .c-verify.json:")
+                lines.append(json.dumps(document["suggested_config"], ensure_ascii=False, indent=2))
+                print("\n".join(lines))
+            else:
+                print(json.dumps(document, ensure_ascii=False, indent=2 if args.detail else None, separators=None if args.detail else (",", ":")))
         else:
             limit = 0 if getattr(args, "actionable", False) else getattr(args, "limit", 5)
             print(render(document, args.format, args.detail, limit=limit))

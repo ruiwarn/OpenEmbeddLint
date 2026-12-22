@@ -561,11 +561,18 @@ class RuntimeIntegrationTests(unittest.TestCase):
         run = self.command("coverage-run", "test", [str(executable)])
         self.assertEqual(run.status, PASS, run.reason)
         result = run_coverage(
-            {"binary": str(executable), "profraw": [str(self.output / "*.profraw")], "sources": [str(FIXTURES / "basic" / "good.c")], "required": True},
+            {"binary": str(executable), "profraw": [str(self.output / "*.profraw")], "sources": [str(FIXTURES / "basic" / "good.c")], "required": True, "thresholds": None},
             self.root, self.output, self.toolchain, 120,
         )
         self.assertEqual(result.status, PASS, result.reason)
         self.assertTrue(any("branch" in gap for gap in result.gaps), result.metrics)
+        # With default thresholds (75% lines / 60% branches), partial branch coverage fails strictly
+        strict = run_coverage(
+            {"binary": str(executable), "profraw": [str(self.output / "*.profraw")], "sources": [str(FIXTURES / "basic" / "good.c")], "required": True},
+            self.root, self.output, self.toolchain, 120,
+        )
+        self.assertEqual(strict.status, FAIL, strict.to_dict())
+        self.assertTrue(any(issue.rule == "coverage-all-branches" for issue in strict.issues), strict.issues)
 
     def test_coverage_show_failure_is_not_a_clean_pass(self):
         source = self.root / "deleted-source.c"
