@@ -1,0 +1,21 @@
+scripts/cverify/compiler.py
+  s_4f7dcdcc5524c8::t_8d24eaa94d82d1 34,190-191,196-219,273-283,291,545-552,554-566,572-577,617,631-635,638-649,652,657-663,666-670,673-685,690-695,697-718,726,728-731,733-734,741-747,749-758,773,793-798,800-806,808-812,817-821,824-829,831-923
+scripts/cverify/state_design.py
+  s_4f7dcdcc5524c8::t_5b8594eec28290 1-640
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.0",
+  "base_commit_sha": "28899f7ee05a0150a71467f1abe3d44ddeda6bfc",
+  "prompts": {},
+  "sessions": {
+    "s_4f7dcdcc5524c8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a201-6649-74c3-ad36-4715b346dfb7",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cloudcli <cloudli@mail.com>"
+    }
+  }
+}
