@@ -4,9 +4,64 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from ..state_design import STATE_DESIGN_ENTITY_RULES, STATE_DESIGN_METRIC_RULES
+
 
 METRIC_RULES = {"readability-function-cognitive-complexity", "readability-function-size", "cyclomatic-complexity", "function-nloc", "function-length"}
 UNSTABLE_CROSS_DECLARATION_RULES = {"misra-c2012-5.8", "misra-c2012-5.9"}
+
+
+_ANON_COORD_RE = re.compile(r"(<anon>@L|<anon_ns@L)(\d+)C(\d+)")
+
+
+def _remap_entity_key(entity: str, old_name: str, new_name: str, old_line_fn=None) -> str | None:
+    if not entity:
+        return entity
+    if old_name != new_name:
+        parts = entity.split(":", 2)
+        if len(parts) >= 2 and parts[1] == new_name:
+            parts[1] = old_name
+            entity = ":".join(parts)
+    if "@L" not in entity or old_line_fn is None:
+        return entity
+    unmapped = False
+
+    def _sub(match: re.Match) -> str:
+        nonlocal unmapped
+        old_ln = old_line_fn(int(match.group(2)))
+        if old_ln is None:
+            unmapped = True
+            return match.group(0)
+        return f"{match.group(1)}{old_ln}C{match.group(3)}"
+
+    remapped = _ANON_COORD_RE.sub(_sub, entity)
+    return None if unmapped else remapped
+
+
+def _state_metric_change(before: dict, after: dict, renames: dict | None = None) -> str:
+    old_m, new_m = before.get("metric"), after.get("metric")
+    if not isinstance(old_m, dict) or not isinstance(new_m, dict):
+        return "unattributed"
+    old_val, old_thr = old_m.get("value"), old_m.get("threshold")
+    new_val, new_thr = new_m.get("value"), new_m.get("threshold")
+    if not all(type(v) is int for v in (old_val, old_thr, new_val, new_thr)):
+        return "unattributed"
+    if old_thr != new_thr:
+        return "unattributed"
+    if new_val > old_val:
+        return "worsened"
+    old_tus = old_m.get("tu_values")
+    new_tus = new_m.get("tu_values")
+    if isinstance(old_tus, dict) and isinstance(new_tus, dict):
+        rename_map = renames or {}
+        for tu_name, cur_v in new_tus.items():
+            if type(cur_v) is not int:
+                return "unattributed"
+            old_tu = rename_map.get(tu_name, tu_name)
+            prev_v = old_tus.get(old_tu)
+            if prev_v is None or (type(prev_v) is int and cur_v > prev_v):
+                return "worsened"
+    return "existing"
 
 
 def normalize_message(message, root_strings):
@@ -159,6 +214,41 @@ def classify_issue(records, current, before_root, after_root, renames, used, map
     def _old_line(line_no):
         return line_no if line_map is None else line_map.get(line_no)
 
+    if issue["rule"] in STATE_DESIGN_METRIC_RULES or issue["rule"] in STATE_DESIGN_ENTITY_RULES:
+        cur_metric = issue.get("metric")
+        entity = cur_metric.get("entity") if isinstance(cur_metric, dict) else None
+        if isinstance(entity, str) and entity:
+            mapped_entity = _remap_entity_key(entity, old_name, name, _old_line)
+            if mapped_entity is None:
+                return "new", [], "no matching diagnostic under the same rule configuration", None
+            if index is not None:
+                candidates = [idx for idx in index["by_entity"].get((old_name, current["check"], issue["rule"], mapped_entity), ()) if idx not in used]
+            else:
+                candidates = [
+                    idx for idx, record in enumerate(records)
+                    if idx not in used
+                    and record["check"] == current["check"]
+                    and record["issue"]["rule"] == issue["rule"]
+                    and record["issue"].get("file") == old_name
+                    and isinstance(record["issue"].get("metric"), dict)
+                    and record["issue"]["metric"].get("entity") == mapped_entity
+                ]
+            if len(candidates) == 1:
+                other = records[candidates[0]]["issue"]
+                if issue["rule"] in STATE_DESIGN_METRIC_RULES:
+                    classification = _state_metric_change(other, issue, renames)
+                    if classification == "existing" and other["severity"] != "error":
+                        classification = "worsened"
+                    return classification, candidates, "compared the same state entity's metric evidence", None
+                other_m = other.get("metric")
+                if not isinstance(other_m, dict) or other_m.get("threshold") != cur_metric.get("threshold"):
+                    return "unattributed", candidates, "state entity threshold changed", _baseline_coords(other)
+                classification = "existing" if other["severity"] == "error" else "worsened"
+                return classification, candidates, "same state entity diagnostic under the same rule configuration", None
+            if candidates:
+                return "unattributed", candidates, "state entity identity is ambiguous", _baseline_coords(records[candidates[0]]["issue"])
+            return "new", [], "no matching diagnostic under the same rule configuration", None
+
     if issue["rule"] in METRIC_RULES:
         if index is not None:
             function = re.search(r"function '(.+?)'", issue["message"])
@@ -190,11 +280,16 @@ def classify_issue(records, current, before_root, after_root, renames, used, map
     exact = [idx for idx in same_line if records[idx]["issue"].get("column") == issue.get("column")]
     if not exact and len(same_line) == 1 and same_bytes:
         exact = same_line
-    if len(exact) == 1:
-        other = records[exact[0]]["issue"]
-        if not same_trace(other.get("notes", []), issue.get("notes", []), before_root, after_root, renames, maps, bytes_equal):
-            return "unattributed", exact, "diagnostic trace changed", _baseline_coords(other)
-        return ("existing" if other["severity"] == "error" else "worsened"), exact, "same diagnostic on an unchanged source line", None
+    if exact:
+        trace_matched = [
+            idx for idx in exact
+            if same_trace(records[idx]["issue"].get("notes", []), issue.get("notes", []), before_root, after_root, renames, maps, bytes_equal)
+        ]
+        if len(trace_matched) == 1:
+            other = records[trace_matched[0]]["issue"]
+            return ("existing" if other["severity"] == "error" else "worsened"), trace_matched, "same diagnostic on an unchanged source line", None
+        if len(exact) == 1 and not trace_matched:
+            return "unattributed", exact, "diagnostic trace changed", _baseline_coords(records[exact[0]]["issue"])
     if candidates:
         target_line = issue["line"] if line_map is None else line_map.get(issue["line"], issue["line"])
         best = min(candidates, key=lambda idx: abs((records[idx]["issue"].get("line") or 0) - target_line))
@@ -222,6 +317,7 @@ def _build_index(records, before_root, after_root):
     after_strs = (str(after_root), after_root.as_posix())
     by_key = {}
     by_metric = {}
+    by_entity = {}
     for idx, record in enumerate(records):
         other = record["issue"]
         file_name = other.get("file")
@@ -231,14 +327,95 @@ def _build_index(records, before_root, after_root):
             func = re.search(r"function '(.+?)'", other["message"])
             if func:
                 by_metric.setdefault((file_name, record["check"], other["rule"], func[1]), []).append(idx)
-    return {"by_key": by_key, "by_metric": by_metric, "after_strs": after_strs, "bytes_equal": {}}
+        metric = other.get("metric")
+        if isinstance(metric, dict) and isinstance(metric.get("entity"), str) and metric["entity"]:
+            by_entity.setdefault((file_name, record["check"], other["rule"], metric["entity"]), []).append(idx)
+    return {"by_key": by_key, "by_metric": by_metric, "by_entity": by_entity, "after_strs": after_strs, "bytes_equal": {}}
+
+
+def _try_exact_match(records, current, before_root, after_root, renames, used, maps, index):
+    """Pass-1 deterministic exact/entity/metric matcher so shifted unchanged lines claim their baseline first."""
+    issue = current["issue"]
+    name = issue.get("file")
+    after = source_path(after_root, name)
+    if not after or type(issue.get("line")) is not int or issue["line"] < 1:
+        return None
+    old_name = renames.get(name, name)
+    before = source_path(before_root, old_name)
+    if before is None:
+        return None
+    bytes_equal = index["bytes_equal"]
+    pair = (old_name, name)
+    same_bytes = bytes_equal.get(pair)
+    if same_bytes is None:
+        same_bytes = before.read_bytes() == after.read_bytes()
+        bytes_equal[pair] = same_bytes
+    if same_bytes:
+        line_map = None
+    else:
+        if name not in maps:
+            maps[name] = unchanged_lines(before, after)
+        line_map = maps[name]
+
+    def _old_line(line_no):
+        return line_no if line_map is None else line_map.get(line_no)
+
+    if issue["rule"] in STATE_DESIGN_METRIC_RULES or issue["rule"] in STATE_DESIGN_ENTITY_RULES:
+        cur_metric = issue.get("metric")
+        entity = cur_metric.get("entity") if isinstance(cur_metric, dict) else None
+        if isinstance(entity, str) and entity:
+            mapped_entity = _remap_entity_key(entity, old_name, name, _old_line)
+            if mapped_entity is None:
+                return None
+            candidates = [idx for idx in index["by_entity"].get((old_name, current["check"], issue["rule"], mapped_entity), ()) if idx not in used]
+            if len(candidates) == 1:
+                other = records[candidates[0]]["issue"]
+                if issue["rule"] in STATE_DESIGN_METRIC_RULES:
+                    classification = _state_metric_change(other, issue, renames)
+                    if classification == "existing" and other["severity"] != "error":
+                        classification = "worsened"
+                    return classification, candidates, "compared the same state entity's metric evidence", None
+                other_m = other.get("metric")
+                if isinstance(other_m, dict) and other_m.get("threshold") == cur_metric.get("threshold"):
+                    classification = "existing" if other["severity"] == "error" else "worsened"
+                    return classification, candidates, "same state entity diagnostic under the same rule configuration", None
+        return None
+
+    if issue["rule"] in METRIC_RULES:
+        function = re.search(r"function '(.+?)'", issue["message"])
+        if function:
+            pool = [idx for idx in index["by_metric"].get((old_name, current["check"], issue["rule"], function[1]), ()) if idx not in used]
+            expected = _old_line(issue.get("line"))
+            mapped = [idx for idx in pool if records[idx]["issue"].get("line") == expected]
+            if len(mapped) == 1:
+                other = records[mapped[0]]["issue"]
+                classification = metric_change(other, issue)
+                if other["severity"] != "error":
+                    classification = "worsened"
+                return classification, mapped, "compared the same function's metric evidence", None
+        return None
+
+    norm = normalize_message(issue["message"], index["after_strs"])
+    candidates = [idx for idx in index["by_key"].get((old_name, current["check"], issue["rule"], norm), ()) if idx not in used]
+    expected_line = _old_line(issue["line"])
+    same_line = [idx for idx in candidates if records[idx]["issue"].get("line") == expected_line]
+    exact = [idx for idx in same_line if records[idx]["issue"].get("column") == issue.get("column")]
+    if exact:
+        trace_matched = [
+            idx for idx in exact
+            if same_trace(records[idx]["issue"].get("notes", []), issue.get("notes", []), before_root, after_root, renames, maps, bytes_equal)
+        ]
+        if len(trace_matched) == 1:
+            other = records[trace_matched[0]]["issue"]
+            return ("existing" if other["severity"] == "error" else "worsened"), trace_matched, "same diagnostic on an unchanged source line", None
+    return None
 
 
 def compare_reports(before, after, before_root, after_root, renames=None, gaps=()):
     before_root, after_root = Path(before_root).resolve(), Path(after_root).resolve()
     old = report_issues(before, before_root)
     index = _build_index(old, before_root, after_root)
-    used, maps, classified = set(), {}, []
+    used, maps = set(), {}
     missing = [*gaps, *execution_gaps(before, "baseline"), *execution_gaps(after, "current")]
     required_failures = []
     for check in after["checks"]:
@@ -259,15 +436,30 @@ def compare_reports(before, after, before_root, after_root, renames=None, gaps=(
         record for record in report_issues(after, after_root)
         if record["issue"]["severity"] == "error" or (record["check"] in required_failures and record["check"] not in required_with_errors)
     ]
-    for current in new:
-        matched_baseline = None
+    rename_map = renames or {}
+    decisions: list[tuple[str, list[int], str, dict | None] | None] = [None] * len(new)
+
+    # Pass 1: reserve exact line/column/trace, entity, and metric matches first so modified lines above
+    # cannot steal baseline records from shifted unchanged lines below.
+    for pos, current in enumerate(new):
         if current["check"] in required_failures:
-            classification, matches, reason = "required", [], "this check always applies to the current snapshot"
+            decisions[pos] = ("required", [], "this check always applies to the current snapshot", None)
+            continue
+        exact_hit = _try_exact_match(old, current, before_root, after_root, rename_map, used, maps, index)
+        if exact_hit is not None:
+            decisions[pos] = exact_hit
+            used.update(exact_hit[1])
+
+    # Pass 2: classify remaining changed, moved, ambiguous, or newly introduced issues.
+    classified = []
+    for pos, current in enumerate(new):
+        if decisions[pos] is not None:
+            classification, matches, reason, matched_baseline = decisions[pos]
         else:
-            classification, matches, reason, matched_baseline = classify_issue(old, current, before_root, after_root, renames or {}, used, maps, index=index)
-            if missing and classification not in ("existing", "worsened"):
-                classification, matches, reason = "unattributed", [], "analysis evidence is incomplete"
-        used.update(matches)
+            classification, matches, reason, matched_baseline = classify_issue(old, current, before_root, after_root, rename_map, used, maps, index=index)
+            used.update(matches)
+        if current["check"] not in required_failures and missing and classification not in ("existing", "worsened"):
+            classification, reason = "unattributed", "analysis evidence is incomplete"
         entry = {**copy.deepcopy(current), "classification": classification, "reason": reason}
         if matched_baseline is not None:
             entry["matched_baseline"] = matched_baseline

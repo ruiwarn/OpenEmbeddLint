@@ -1,6 +1,6 @@
 ---
 name: openembeddlint
-description: Verify C/C++ changes with a bundled private LLVM/Cppcheck/Lizard toolchain on Windows, Linux and macOS. Use for static analysis, bug detection, clang-format, McCabe cyclomatic complexity, cognitive complexity, readability and maintainability review, pre-commit checks, build/test verification, ASan/UBSan, llvm-cov branch coverage, libFuzzer, stack usage analysis, packed-member alignment checks, multi-target firmware builds, and explicit evidence about checks that were not executed.
+description: Verify C/C++ changes with a bundled private LLVM/Cppcheck/Lizard toolchain on Windows, Linux and macOS. Use for static analysis, bug detection, clang-format, McCabe cyclomatic complexity, cognitive complexity, readability and maintainability review, state-design anti-bloat governance (struct fields, bool flags, file statics, mutable globals), pre-commit checks, build/test verification, ASan/UBSan, llvm-cov branch coverage, libFuzzer, stack usage analysis, packed-member alignment checks, multi-target firmware builds, and explicit evidence about checks that were not executed.
 ---
 
 # OpenEmbeddLint

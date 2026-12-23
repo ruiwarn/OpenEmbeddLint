@@ -700,15 +700,32 @@ class RuntimeIntegrationTests(unittest.TestCase):
             temp = Path(directory) / "tmp"
             stale = temp / "c-verify-old123"
             explicit = temp / "run-keep123"
+            foreign = temp / "c-verify-foreign123"
+            decoy = temp / "c-verify-decoy123"
             stale.mkdir(parents=True)
-            (stale / "artifact.txt").write_text("stale", encoding="utf-8")
+            stale_report = stale / "report.json"
+            stale_report.write_text(json.dumps({
+                "schema_version": 1,
+                "generated_at": "2026-01-01T00:00:00Z",
+                "host": {"system": "test", "machine": "x86_64", "python": "3.13"},
+                "tool_platform": "windows-x86_64",
+                "report_path": str(stale_report),
+                "summary": {"status": "PASS", "complete": True},
+                "checks": [],
+            }), encoding="utf-8")
             explicit.mkdir(parents=True)
+            foreign.mkdir(parents=True)
+            (foreign / "artifact.txt").write_text("keep foreign", encoding="utf-8")
+            decoy.mkdir(parents=True)
+            (decoy / "report.json").write_text('{"columns":["schema_version","generated_at","host"]}', encoding="utf-8")
             with patch("cverify.cli.tempfile.gettempdir", return_value=str(temp)):
                 status, doc = invoke(["--prune-temp"])
             self.assertEqual(status, 0, doc)
             self.assertEqual((doc["pruned_dirs"], doc["freed_bytes"] >= 5), (1, True))
             self.assertFalse(stale.exists())
             self.assertTrue(explicit.exists())
+            self.assertTrue(foreign.exists())
+            self.assertTrue(decoy.exists())
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "proj"

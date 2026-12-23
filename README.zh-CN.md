@@ -9,7 +9,8 @@ Cppcheck、MISRA-C:2012 检查、clang-format 和 Lizard。
 ## 功能
 
 - 使用真实编译数据库，保留目标、ABI、宏定义、头文件和响应文件上下文。
-- 完整扫描前后版本，区分新增、恶化和未变化的问题；存量违规不能抵消新增违规。
+- 完整扫描前后版本，区分新增、恶化和未变化的问题（两阶段归因避免行号位移引发的多米诺误判）；存量违规不能抵消新增违规。
+- 通过共享 libclang AST 的内置 `state-design` 检查器治理状态膨胀（`oel-external-mutable-global`、`oel-struct-field-count`、`oel-struct-bool-count`、`oel-file-static-count`、`oel-file-static-bool-count`）并收紧局部变量上限（10），引导使用显式状态机、内聚子结构体和查表驱动。
 - 明确区分违规、执行错误、跳过和证据不足。
 - 接入工程声明的宿主构建、测试、ASan/UBSan、LLVM 覆盖率及显式模糊测试。
 - 使用专用的平台工具目录，分析器缺失时不会悄悄改用 PATH 中的其他版本。
@@ -23,7 +24,7 @@ Cppcheck、MISRA-C:2012 检查、clang-format 和 Lizard。
 [pipx](https://pipx.pypa.io/stable/how-to/install-pipx.html)，然后执行：
 
 ```sh
-pipx install https://github.com/ruiwarn/OpenEmbeddLint/releases/download/v3.4.0/openembeddlint-3.4.0-py3-none-any.whl
+pipx install https://github.com/ruiwarn/OpenEmbeddLint/releases/download/v3.5.0/openembeddlint-3.5.0-py3-none-any.whl
 pipx ensurepath
 openembeddlint --version
 openembeddlint-tools install

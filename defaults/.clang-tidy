@@ -9,6 +9,6 @@
     "readability-function-size.BranchThreshold": "30",
     "readability-function-size.ParameterThreshold": "8",
     "readability-function-size.NestingThreshold": "5",
-    "readability-function-size.VariableThreshold": "30"
+    "readability-function-size.VariableThreshold": "10"
   }
 }

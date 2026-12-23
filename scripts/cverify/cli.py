@@ -29,7 +29,7 @@ from .checks import (
 from .compilation import HEADER_SUFFIXES, SOURCE_SUFFIXES, locate_compdb
 from .compiler import (
     default_compiler_severity_overrides,
-    run_packed_escape_check,
+    run_libclang_ast_checks,
     run_strict_clang_syntax,
     strict_clang_extra_args,
     strict_clang_tidy_check_globs,
@@ -283,8 +283,106 @@ def _dir_bytes(path: Path) -> int:
     return total
 
 
-def prune_temp_runs(parent: Path, *, keep_last: int = 30, max_age_days: float = 7.0, exclude: set[Path] = frozenset()) -> tuple[int, int]:
-    """Best-effort removal of stale default c-verify-* temp directories."""
+_TEMP_MARKER = ".oel-run.json"
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _write_temp_marker(run_dir: Path, *, active: bool) -> None:
+    try:
+        (run_dir / _TEMP_MARKER).write_text(
+            json.dumps({"owner": "openembeddlint", "pid": os.getpid(), "active": active}),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _is_owned_finished_temp_run(entry: Path) -> bool:
+    marker = entry / _TEMP_MARKER
+    if marker.is_file():
+        try:
+            meta = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(meta, dict):
+            return False
+        if meta.get("owner") != "openembeddlint" or type(meta.get("pid")) is not int or type(meta.get("active")) is not bool:
+            return False
+        if meta["active"] and _pid_is_alive(meta["pid"]):
+            return False
+        return True
+    # Legacy OpenEmbeddLint temp dirs created before v3.5.0 must parse as an OpenEmbeddLint report.json
+    # whose embedded report_path points back to this exact file.
+    report = entry / "report.json"
+    if not report.is_file():
+        return False
+    try:
+        if report.stat().st_size > 64 * 1024 * 1024:
+            return False
+        data = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    host = data.get("host")
+    raw_report_path = data.get("report_path")
+    if (
+        data.get("schema_version") != SCHEMA_VERSION
+        or not isinstance(host, dict)
+        or not {"system", "machine", "python"}.issubset(host)
+        or not isinstance(data.get("tool_platform"), str)
+        or not isinstance(data.get("checks"), list)
+        or not isinstance(data.get("summary"), dict)
+        or not isinstance(raw_report_path, str)
+    ):
+        return False
+    try:
+        return Path(raw_report_path).resolve() == report.resolve()
+    except OSError:
+        return False
+
+
+def _temp_budget_from_env() -> tuple[int, int]:
+    keep_env = os.environ.get("OPENEMBEDDLINT_TEMP_KEEP")
+    max_mb_env = os.environ.get("OPENEMBEDDLINT_TEMP_MAX_MB")
+    keep_last = int(keep_env) if (keep_env and keep_env.isdigit()) else 5
+    max_bytes = int(max_mb_env) * 1024 * 1024 if (max_mb_env and max_mb_env.isdigit()) else 100 * 1024 * 1024
+    return keep_last, max_bytes
+
+
+def prune_temp_runs(
+    parent: Path,
+    *,
+    keep_last: int = 5,
+    max_age_days: float = 1.0,
+    max_total_bytes: int | None = 100 * 1024 * 1024,
+    exclude: set[Path] = frozenset(),
+) -> tuple[int, int]:
+    """Best-effort removal of stale owned OpenEmbeddLint c-verify-* temp dirs with count, age, and total-byte caps."""
     if not parent.is_dir():
         return 0, 0
     cutoff = time.time() - (max_age_days * 86400.0)
@@ -292,16 +390,24 @@ def prune_temp_runs(parent: Path, *, keep_last: int = 30, max_age_days: float = 
     for entry in parent.iterdir():
         if not entry.name.startswith("c-verify-") or not entry.is_dir() or entry in exclude:
             continue
+        if not _is_owned_finished_temp_run(entry):
+            continue
         try:
             candidates.append((entry.stat().st_mtime, entry))
         except OSError:
             continue
     candidates.sort(key=lambda item: item[0], reverse=True)
-    pruned, freed = 0, 0
+    pruned, freed, kept_bytes = 0, 0, 0
     for idx, (mtime, entry) in enumerate(candidates):
-        if idx < keep_last and mtime >= cutoff:
-            continue
         size = _dir_bytes(entry)
+        within_budget = (
+            idx < keep_last
+            and mtime >= cutoff
+            and (max_total_bytes is None or (kept_bytes + size) <= max_total_bytes)
+        )
+        if within_budget:
+            kept_bytes += size
+            continue
         try:
             shutil.rmtree(entry)
             pruned += 1
@@ -309,6 +415,40 @@ def prune_temp_runs(parent: Path, *, keep_last: int = 30, max_age_days: float = 
         except OSError:
             continue
     return pruned, freed
+
+
+def _slim_default_temp_run(output_dir: Path, document: dict) -> None:
+    """Drop redundant sub-reports and parsed intermediate logs inside auto-created temp dirs and clear removed refs."""
+    summary = document.get("summary") or {}
+    gate = document.get("gate") or {}
+    if (
+        summary.get("status") == ERROR
+        or gate.get("status") in (ERROR, "INCOMPLETE")
+        or not summary.get("complete", True)
+        or (gate and not gate.get("complete", True))
+    ):
+        return
+    for sub in ("logs", "targets", "baseline", "current"):
+        target = output_dir / sub
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+    if isinstance(document.get("compdb"), str) and not Path(document["compdb"]).is_file():
+        document["compdb"] = None
+    if isinstance(document.get("gate"), dict):
+        for ref_key in ("baseline_report", "current_report"):
+            raw = document["gate"].get(ref_key)
+            if isinstance(raw, str) and not Path(raw).is_file():
+                document["gate"].pop(ref_key, None)
+    for chk in document.get("checks", ()):
+        if not isinstance(chk, dict):
+            continue
+        if isinstance(chk.get("log"), str) and not Path(chk["log"]).is_file():
+            chk["log"] = None
+        runs = (chk.get("metrics") or {}).get("runs")
+        if isinstance(runs, list):
+            for entry in runs:
+                if isinstance(entry, dict) and isinstance(entry.get("log"), str) and not Path(entry["log"]).is_file():
+                    entry.pop("log", None)
 
 
 def make_output_dir(value: str | None, root: Path | None = None) -> Path:
@@ -320,7 +460,9 @@ def make_output_dir(value: str | None, root: Path | None = None) -> Path:
     parent.mkdir(parents=True, exist_ok=True)
     created = Path(tempfile.mkdtemp(prefix="run-" if value else "c-verify-", dir=parent))
     if value is None:
-        prune_temp_runs(parent, keep_last=30, max_age_days=7.0, exclude={created})
+        _write_temp_marker(created, active=True)
+        keep_last, max_bytes = _temp_budget_from_env()
+        prune_temp_runs(parent, keep_last=max(0, keep_last - 1), max_age_days=1.0, max_total_bytes=max_bytes, exclude={created})
     return created
 
 
@@ -453,14 +595,20 @@ def _run_target_static_checks(
             exclude_directories=exclude_dirs, jobs=jobs, driver_cache=driver_cache,
             severity_overrides=tidy_overrides, extra_args_before=tidy_extra_before, extra_args_after=tidy_extra_after,
         ))
-    if not args.skip_clang_tidy or strict_required:
-        packed_res = run_packed_escape_check(
+    state_cfg = config.get("state_design") or {}
+    run_packed = (not args.skip_clang_tidy) or strict_required
+    run_state = bool(state_cfg.get("enabled", True))
+    if run_packed or run_state:
+        packed_res, state_res = run_libclang_ast_checks(
             files, root, toolchain, {**config, "static": static_cfg}, args.timeout, logs, compdb,
             config["suppressions"], severity_overrides, exclude_directories=exclude_dirs,
             jobs=jobs, driver_cache=driver_cache, force_required=strict_required,
+            run_packed=run_packed, run_state=run_state,
         )
-        if packed_res.status != SKIP or strict_required:
+        if run_packed and (packed_res.status != SKIP or strict_required):
             checks.append(packed_res)
+        if run_state and (state_res.status != SKIP or bool(state_cfg.get("required", False))):
+            checks.append(state_res)
     if target is not None:
         return [_tag_check_for_target(c, target.id) for c in checks]
     return checks
@@ -655,44 +803,61 @@ def run(args: argparse.Namespace) -> tuple[dict, int]:
         return discover_project(root), 0
     output_dir = make_output_dir(args.output_dir, root)
     toolchain = Toolchain(SKILL_DIR)
-    if args.doctor:
-        checks = doctor(toolchain, output_dir)
-        context = {"profile": "doctor", "tool_platform": toolchain.platform, "tool_root": str(toolchain.root), "report_path": str(output_dir / "report.json")}
-        document = full_document(context, checks, [])
-    elif args.self_test:
-        process = run_process([Path(sys.executable), "-m", "unittest", "discover", "-s", SKILL_DIR / "tests", "-v"], cwd=SKILL_DIR, timeout_s=max(args.timeout, 600), log_path=output_dir / "logs" / "self-test.log", extra_env=toolchain.environment())
-        output = process.stdout + process.stderr
-        ran_match = re.search(r"Ran (\d+) tests?", output)
-        tests_run = int(ran_match.group(1)) if ran_match else 0
-        skipped_match = re.search(r"skipped=(\d+)", output)
-        tests_skipped = int(skipped_match.group(1)) if skipped_match else 0
-        if process.exit_code != 0:
-            status = "FAIL"
-        elif tests_skipped:
-            status = SKIP
-        elif tests_run == 0 or process.start_error or process.timed_out:
-            status = ERROR
+    try:
+        if args.doctor:
+            checks = doctor(toolchain, output_dir)
+            context = {"profile": "doctor", "tool_platform": toolchain.platform, "tool_root": str(toolchain.root), "report_path": str(output_dir / "report.json")}
+            document = full_document(context, checks, [])
+        elif args.self_test:
+            process = run_process([Path(sys.executable), "-m", "unittest", "discover", "-s", SKILL_DIR / "tests", "-v"], cwd=SKILL_DIR, timeout_s=max(args.timeout, 600), log_path=output_dir / "logs" / "self-test.log", extra_env=toolchain.environment())
+            output = process.stdout + process.stderr
+            ran_match = re.search(r"Ran (\d+) tests?", output)
+            tests_run = int(ran_match.group(1)) if ran_match else 0
+            skipped_match = re.search(r"skipped=(\d+)", output)
+            tests_skipped = int(skipped_match.group(1)) if skipped_match else 0
+            if process.exit_code != 0:
+                status = "FAIL"
+            elif tests_skipped:
+                status = SKIP
+            elif tests_run == 0 or process.start_error or process.timed_out:
+                status = ERROR
+            else:
+                status = PASS
+            check = CheckResult("self-test", "correctness", status, command=process.command, exit_code=process.exit_code, duration_s=process.duration_s, log=process.log, metrics={"tests_run": tests_run, "tests_skipped": tests_skipped, "output_tail": output[-1000:]})
+            if process.exit_code != 0:
+                check.reason = output[-2000:]
+            elif tests_skipped:
+                check.reason = f"{tests_skipped} required runtime/self checks were skipped"
+            elif status == ERROR:
+                check.reason = process.start_error or "no self-tests ran or the process timed out"
+            document = full_document({"profile": "self-test", "tool_platform": toolchain.platform, "report_path": str(output_dir / "report.json")}, [check], [])
         else:
-            status = PASS
-        check = CheckResult("self-test", "correctness", status, command=process.command, exit_code=process.exit_code, duration_s=process.duration_s, log=process.log, metrics={"tests_run": tests_run, "tests_skipped": tests_skipped, "output_tail": output[-1000:]})
-        if process.exit_code != 0:
-            check.reason = output[-2000:]
-        elif tests_skipped:
-            check.reason = f"{tests_skipped} required runtime/self checks were skipped"
-        elif status == ERROR:
-            check.reason = process.start_error or "no self-tests ran or the process timed out"
-        document = full_document({"profile": "self-test", "tool_platform": toolchain.platform, "report_path": str(output_dir / "report.json")}, [check], [])
-    else:
-        if args.baseline or args.git_staged or args.git_modified or args.git_all:
-            document = run_incremental(args, root, toolchain, output_dir, load_config, project_report)
-        else:
-            config, sources = load_config(root, args.config)
-            files = select_files(args, root, config)
-            targets = resolve_targets(root, config, args.compdb, getattr(args, "target", ()), output_dir)
-            primary_db = targets[0].compdb if len(targets) == 1 else None
-            document = project_report(args, root, toolchain, config, files, primary_db, output_dir, sources, targets=targets)
-    report_path = Path(document["report_path"])
-    report_path.write_text(dump_report_json(document), encoding="utf-8")
+            if args.baseline or args.git_staged or args.git_modified or args.git_all:
+                document = run_incremental(args, root, toolchain, output_dir, load_config, project_report)
+            else:
+                config, sources = load_config(root, args.config)
+                files = select_files(args, root, config)
+                targets = resolve_targets(root, config, args.compdb, getattr(args, "target", ()), output_dir)
+                primary_db = targets[0].compdb if len(targets) == 1 else None
+                document = project_report(args, root, toolchain, config, files, primary_db, output_dir, sources, targets=targets)
+        report_path = Path(document["report_path"])
+        if args.output_dir is None and not args.detail:
+            _slim_default_temp_run(output_dir, document)
+        report_path.write_text(dump_report_json(document), encoding="utf-8")
+    finally:
+        if args.output_dir is None:
+            _write_temp_marker(output_dir, active=False)
+            keep_last, max_bytes = _temp_budget_from_env()
+            current_bytes = _dir_bytes(output_dir)
+            # Preserve the active run's report.json so the returned report_path remains readable;
+            # if the current run alone exceeds max_bytes, negative remaining budget prunes every prior owned dir.
+            prune_temp_runs(
+                output_dir.parent,
+                keep_last=max(0, keep_last - 1),
+                max_age_days=1.0,
+                max_total_bytes=max_bytes - current_bytes,
+                exclude={output_dir},
+            )
     return document, exit_code(document.get("gate", document["summary"]))
 
 

@@ -31,6 +31,7 @@ class Issue:
     column: int | None = None
     dimension: str = "correctness"
     notes: list[dict] = field(default_factory=list)
+    metric: dict | None = None
 
 
 @dataclass
@@ -53,6 +54,9 @@ class CheckResult:
 
     def to_dict(self) -> dict:
         result = asdict(self)
+        for item in result.get("issues", ()):
+            if item.get("metric") is None:
+                item.pop("metric", None)
         result["duration_s"] = round(self.duration_s, 3)
         return result
 

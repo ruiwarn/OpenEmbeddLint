@@ -74,6 +74,10 @@ _DEFAULT_GATE_REASONS = {
     "worsened": "compared the same function's metric evidence",
     "required": "this check always applies to the current snapshot",
 }
+_LOCAL_VAR_HINT = (
+    "Consolidate local state with cohesive structs, lookup tables, or explicit FSM phases "
+    "instead of splitting functions mechanically."
+)
 _MISRA_PARTIAL_GAP = "MISRA-C:2012 addon provides partial automatic checking; whole-program, manual and compliance acceptance remain separate"
 _SEVERITY_RANK = {"error": 0, "warning": 1, "info": 2}
 _STATUS_RANK = {ERROR: 0, FAIL: 1, SKIP: 2, PASS: 3}
@@ -95,6 +99,10 @@ def _compact_issue(issue: dict) -> dict:
         item["line"] = issue["line"]
     if issue.get("column"):
         item["column"] = issue["column"]
+    if issue.get("rule") == "readability-function-size" and any(
+        "variables (threshold" in str(note.get("message", "")) for note in issue.get("notes", ())
+    ):
+        item["hint"] = _LOCAL_VAR_HINT
     return item
 
 

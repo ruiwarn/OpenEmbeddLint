@@ -31,6 +31,7 @@ from .compilation import (
     split_compiler_command,
 )
 from .execution import ERROR, FAIL, PASS, SKIP, CheckResult, Issue, Toolchain, ToolUnavailable, run_process
+from .state_design import collect_state_design_issues, normalize_state_design_config
 
 
 STRICT_ERROR_WARNINGS: tuple[str, ...] = (
@@ -186,10 +187,36 @@ def _load_libclang(dll_path: str):
     lib.clang_Cursor_getOffsetOfField.restype = ctypes.c_longlong
     lib.clang_getCursorSpelling.argtypes = [_CXCursor]
     lib.clang_getCursorSpelling.restype = _CXString
+    lib.clang_getTypeSpelling.argtypes = [_CXType]
+    lib.clang_getTypeSpelling.restype = _CXString
     lib.clang_getCursorReferenced.argtypes = [_CXCursor]
     lib.clang_getCursorReferenced.restype = _CXCursor
     lib.clang_getCursorSemanticParent.argtypes = [_CXCursor]
     lib.clang_getCursorSemanticParent.restype = _CXCursor
+    lib.clang_getCanonicalCursor.argtypes = [_CXCursor]
+    lib.clang_getCanonicalCursor.restype = _CXCursor
+    lib.clang_getCursorUSR.argtypes = [_CXCursor]
+    lib.clang_getCursorUSR.restype = _CXString
+    lib.clang_getCursorLinkage.argtypes = [_CXCursor]
+    lib.clang_getCursorLinkage.restype = ctypes.c_int
+    lib.clang_Cursor_getStorageClass.argtypes = [_CXCursor]
+    lib.clang_Cursor_getStorageClass.restype = ctypes.c_int
+    lib.clang_isCursorDefinition.argtypes = [_CXCursor]
+    lib.clang_isCursorDefinition.restype = ctypes.c_uint
+    lib.clang_isConstQualifiedType.argtypes = [_CXType]
+    lib.clang_isConstQualifiedType.restype = ctypes.c_uint
+    lib.clang_getTypedefDeclUnderlyingType.argtypes = [_CXCursor]
+    lib.clang_getTypedefDeclUnderlyingType.restype = _CXType
+    lib.clang_getTypeDeclaration.argtypes = [_CXType]
+    lib.clang_getTypeDeclaration.restype = _CXCursor
+    lib.clang_Cursor_getVarDeclInitializer.argtypes = [_CXCursor]
+    lib.clang_Cursor_getVarDeclInitializer.restype = _CXCursor
+    lib.clang_Cursor_isAnonymousRecordDecl.argtypes = [_CXCursor]
+    lib.clang_Cursor_isAnonymousRecordDecl.restype = ctypes.c_uint
+    lib.clang_Cursor_isAnonymous.argtypes = [_CXCursor]
+    lib.clang_Cursor_isAnonymous.restype = ctypes.c_uint
+    lib.clang_Cursor_isBitField.argtypes = [_CXCursor]
+    lib.clang_Cursor_isBitField.restype = ctypes.c_uint
     lib.clang_getPointeeType.argtypes = [_CXType]
     lib.clang_getPointeeType.restype = _CXType
     lib.clang_getArrayElementType.argtypes = [_CXType]
@@ -243,8 +270,17 @@ def _pointee_required_align(lib, pointer_type: _CXType) -> int:
     return align if align > 0 else 1
 
 
-def analyze_packed_escapes_in_process(dll_path: str, source_file: str, compile_args: Sequence[str], root_str: str) -> dict:
-    """Parse one translation unit via libclang and detect unaligned packed-member escapes."""
+def analyze_ast_in_process(
+    dll_path: str,
+    source_file: str,
+    compile_args: Sequence[str],
+    root_str: str,
+    *,
+    run_packed: bool = True,
+    state_config: dict | None = None,
+    clang_exe: str | None = None,
+) -> dict:
+    """Parse one translation unit via libclang once and run packed-escape and/or state-design AST checks."""
     lib = _load_libclang(dll_path)
     idx = lib.clang_createIndex(0, 0)
     encoded = [arg.encode("utf-8") for arg in compile_args]
@@ -252,7 +288,7 @@ def analyze_packed_escapes_in_process(dll_path: str, source_file: str, compile_a
     tu = lib.clang_parseTranslationUnit(idx, source_file.encode("utf-8"), c_args, len(encoded), None, 0, 0)
     if not tu:
         lib.clang_disposeIndex(idx)
-        return {"error": f"libclang failed to parse translation unit: {source_file}", "issues": []}
+        return {"error": f"libclang failed to parse translation unit: {source_file}", "packed_issues": [], "state_issues": []}
 
     fatal_errors: list[str] = []
     try:
@@ -506,19 +542,37 @@ def analyze_packed_escapes_in_process(dll_path: str, source_file: str, compile_a
             ancestors.pop()
 
         root_cursor = lib.clang_getTranslationUnitCursor(tu)
-        for top in _children_of(root_cursor):
-            fname, _, _ = _location(top)
-            if fname:
-                try:
-                    if not Path(fname).resolve().is_relative_to(root_resolved):
+        if run_packed:
+            for top in _children_of(root_cursor):
+                fname, _, _ = _location(top)
+                if fname:
+                    try:
+                        if not Path(fname).resolve().is_relative_to(root_resolved):
+                            continue
+                    except OSError:
                         continue
-                except OSError:
-                    continue
-            _walk(top, [])
-        return {"error": fatal_errors[0] if fatal_errors else None, "issues": issues}
+                _walk(top, [])
+        state_issues: list[dict] = []
+        if state_config and state_config.get("enabled", True):
+            state_issues = collect_state_design_issues(
+                lib, tu, root_cursor, source_file, root_resolved, state_config,
+                children_of=_children_of, location_of=_location, cx_str_fn=_cx_str, token_cls=_CXToken,
+                clang_exe=clang_exe, compile_args=list(compile_args),
+            )
+        return {
+            "error": fatal_errors[0] if fatal_errors else None,
+            "packed_issues": issues,
+            "state_issues": state_issues,
+        }
     finally:
         lib.clang_disposeTranslationUnit(tu)
         lib.clang_disposeIndex(idx)
+
+
+def analyze_packed_escapes_in_process(dll_path: str, source_file: str, compile_args: Sequence[str], root_str: str) -> dict:
+    """Backward-compatible wrapper returning packed-member escape issues for one translation unit."""
+    data = analyze_ast_in_process(dll_path, source_file, compile_args, root_str, run_packed=True, state_config=None)
+    return {"error": data.get("error"), "issues": data.get("packed_issues", [])}
 
 
 def _prepare_libclang_args(
@@ -560,7 +614,7 @@ def _prepare_libclang_args(
     return [*driver_args, *cleaned, *config.get("extra_args", [])]
 
 
-def run_packed_escape_check(
+def run_libclang_ast_checks(
     files: Sequence[Path],
     root: Path,
     toolchain: Toolchain,
@@ -574,57 +628,134 @@ def run_packed_escape_check(
     jobs: int = 1,
     driver_cache: dict | None = None,
     force_required: bool = False,
-) -> CheckResult:
-    """Run isolated libclang AST packed-member alignment escape analysis on selected C/C++ TUs."""
+    *,
+    run_packed: bool = True,
+    run_state: bool = True,
+) -> tuple[CheckResult, CheckResult]:
+    """Run shared isolated libclang AST analysis once per TU and emit packed-alignment and state-design CheckResults."""
     section = config.get("compiler_diagnostics") or {}
     mode = "required" if force_required else section.get("mode", "auto")
-    packed_enabled = True if force_required else bool(section.get("packed_escape", True))
-    required = force_required or mode == "required"
-    if mode == "off" or not packed_enabled:
-        return CheckResult("packed-alignment", "correctness", SKIP, required=False, reason="disabled by configuration")
+    packed_enabled = run_packed and (True if force_required else (mode != "off" and bool(section.get("packed_escape", True))))
+    packed_required = force_required or (packed_enabled and mode == "required")
+
+    state_cfg = normalize_state_design_config(config.get("state_design"))
+    state_enabled = run_state and bool(state_cfg.get("enabled", True))
+    state_required = state_enabled and bool(state_cfg.get("required", False))
+    state_policy = str(state_cfg.get("policy", "blocking"))
+
+    packed_res = CheckResult("packed-alignment", "correctness", SKIP, required=False, reason="disabled by configuration")
+    state_res = CheckResult("state-design", "maintainability", SKIP, required=False, reason="disabled by configuration", policy=state_policy)
+    if not packed_enabled and not state_enabled:
+        return packed_res, state_res
 
     selected = [file for file in files if file.suffix.lower() in SOURCE_SUFFIXES]
+    missing_compdb: list[Path] = []
     if compdb is not None:
         try:
             sources = compdb_sources(compdb)
         except ValueError as error:
-            return unavailable("packed-alignment", "correctness", required, str(error))
+            if packed_enabled:
+                packed_res = unavailable("packed-alignment", "correctness", packed_required, str(error))
+            if state_enabled:
+                state_res = unavailable("state-design", "maintainability", state_required, str(error))
+                state_res.policy = state_policy
+            return packed_res, state_res
+        missing_compdb = [file for file in selected if file.resolve() not in sources]
         selected = [file for file in selected if file.resolve() in sources]
     elif not config.get("static", {}).get("allow_without_compdb", False):
-        return CheckResult("packed-alignment", "correctness", ERROR if required else SKIP, required=required, reason="compilation database not found")
+        if packed_enabled:
+            packed_res = CheckResult("packed-alignment", "correctness", ERROR if packed_required else SKIP, required=packed_required, reason="compilation database not found")
+        if state_enabled:
+            state_res = CheckResult("state-design", "maintainability", ERROR if state_required else SKIP, required=state_required, reason="compilation database not found", policy=state_policy)
+        return packed_res, state_res
 
     if not selected:
-        return CheckResult("packed-alignment", "correctness", ERROR if required else SKIP, required=required, reason="no C/C++ translation units selected")
+        missing_reason = (
+            "no compilation database entry: " + ", ".join(relative(f, root) for f in missing_compdb)
+            if missing_compdb else "no C/C++ translation units selected"
+        )
+        if packed_enabled:
+            packed_res = CheckResult("packed-alignment", "correctness", ERROR if packed_required else SKIP, required=packed_required, reason=missing_reason)
+            if missing_compdb:
+                packed_res.gaps.extend(f"no compilation database entry: {relative(f, root)}" for f in missing_compdb)
+        if state_enabled:
+            state_res = CheckResult("state-design", "maintainability", ERROR if state_required else SKIP, required=state_required, reason=missing_reason, policy=state_policy)
+            if missing_compdb:
+                state_res.gaps.extend(f"no compilation database entry: {relative(f, root)}" for f in missing_compdb)
+        return packed_res, state_res
 
     try:
         dll = toolchain.find_libclang()
     except ToolUnavailable as error:
-        return unavailable("packed-alignment", "correctness", required, str(error))
+        if packed_enabled:
+            packed_res = unavailable("packed-alignment", "correctness", packed_required, str(error))
+        if state_enabled:
+            state_res = unavailable("state-design", "maintainability", state_required, str(error))
+            state_res.policy = state_policy
+        return packed_res, state_res
     if dll is None:
-        return unavailable("packed-alignment", "correctness", required, f"private libclang library missing under {toolchain.root}")
+        msg = f"private libclang library missing under {toolchain.root}"
+        if packed_enabled:
+            packed_res = unavailable("packed-alignment", "correctness", packed_required, msg)
+        if state_enabled:
+            state_res = unavailable("state-design", "maintainability", state_required, msg)
+            state_res.policy = state_policy
+        return packed_res, state_res
 
-    result = CheckResult("packed-alignment", "correctness", PASS, required=required, tool=str(dll))
+    if packed_enabled:
+        packed_res = CheckResult("packed-alignment", "correctness", PASS, required=packed_required, tool=str(dll))
+        if missing_compdb:
+            packed_res.gaps.extend(f"no compilation database entry: {relative(f, root)}" for f in missing_compdb)
+            if packed_required:
+                packed_res.status = ERROR
+                packed_res.reason = "no compilation database entry: " + ", ".join(relative(f, root) for f in missing_compdb)
+    if state_enabled:
+        state_res = CheckResult("state-design", "maintainability", PASS, required=state_required, tool=str(dll), policy=state_policy)
+        if missing_compdb:
+            state_res.gaps.extend(f"no compilation database entry: {relative(f, root)}" for f in missing_compdb)
+            if state_required:
+                state_res.status = ERROR
+                state_res.reason = "no compilation database entry: " + ", ".join(relative(f, root) for f in missing_compdb)
+
     cache = {} if driver_cache is None else driver_cache
     static_cfg = config.get("static") or {}
     scripts_dir = str((toolchain.skill_dir / "scripts").resolve())
     helper_code = (
         "import json, sys;"
         f"sys.path.insert(0, {json.dumps(scripts_dir)});"
-        "from cverify.compiler import analyze_packed_escapes_in_process;"
+        "from cverify.compiler import analyze_ast_in_process;"
         "payload = json.loads(sys.stdin.read());"
-        "print(json.dumps(analyze_packed_escapes_in_process(payload['dll'], payload['file'], payload['args'], payload['root'])))"
+        "print(json.dumps(analyze_ast_in_process("
+        "payload['dll'], payload['file'], payload['args'], payload['root'], "
+        "run_packed=payload['run_packed'], state_config=payload['state_config'], "
+        "clang_exe=payload.get('clang_exe'))))"
     )
+    clang_c_exe = toolchain.find("clang")
+    clang_cpp_exe = toolchain.find("clang++")
 
     prepared: list[tuple[int, Path, list[str], Path, str]] = []
     for index, file in enumerate(selected):
         try:
             c_args = _prepare_libclang_args(file, root, compdb, toolchain, static_cfg, cache)
         except (ToolUnavailable, ValueError) as error:
-            result.status = ERROR
-            result.reason = str(error)
-            return result
+            if packed_enabled:
+                packed_res.status = ERROR
+                packed_res.reason = str(error)
+            if state_enabled:
+                state_res.status = ERROR
+                state_res.reason = str(error)
+            return packed_res, state_res
         cwd = Path(find_compdb_entry(compdb, file)["directory"]) if compdb is not None else root
-        payload = json.dumps({"dll": str(dll), "file": str(file), "args": c_args, "root": str(root)})
+        driver_exe = clang_cpp_exe if file.suffix.lower() != ".c" else clang_c_exe
+        payload = json.dumps({
+            "dll": str(dll),
+            "file": str(file),
+            "args": c_args,
+            "root": str(root),
+            "run_packed": packed_enabled,
+            "state_config": state_cfg if state_enabled else None,
+            "clang_exe": str(driver_exe) if driver_exe is not None else None,
+        })
         prepared.append((index, file, [sys.executable, "-I", "-c", helper_code], cwd, payload))
 
     environment = toolchain.environment()
@@ -639,7 +770,7 @@ def run_packed_escape_check(
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_s,
             )
             from .execution import ProcessResult
-            log_file = logs / f"packed-alignment-{index}.log"
+            log_file = logs / f"libclang-ast-{index}.log"
             log_file.parent.mkdir(parents=True, exist_ok=True)
             log_file.write_text(proc.stdout + "\n" + proc.stderr, encoding="utf-8")
             return index, file, ProcessResult(argv, proc.returncode, proc.stdout, proc.stderr, _time.monotonic() - started, str(log_file))
@@ -659,43 +790,137 @@ def run_packed_escape_check(
     exclude_dirs = effective_exclude_dirs(exclude_directories, files, root)
     selected_rel = {relative(file, root).replace("\\", "/") for file in files}
     line_cache: dict[str, list[str] | None] = {}
+    seen_packed: set[tuple] = set()
+    # Aggregate state-design issues across TUs deterministically, preserving per-TU metric values
+    # so macro-divergent header structs never lose a regression due to TU traversal order.
+    state_by_key: dict[tuple, dict] = {}
+    state_order: list[tuple] = []
+
     for _, file, proc in completed:
-        result.metrics.setdefault("runs", []).append(_run_logs(proc, root))
-        result.duration_s += proc.duration_s
-        result.files.append(relative(file, root))
+        rel_file = relative(file, root)
+        run_log = _run_logs(proc, root)
+        for enabled, target_res in ((packed_enabled, packed_res), (state_enabled, state_res)):
+            if enabled:
+                target_res.metrics.setdefault("runs", []).append(run_log)
+                target_res.duration_s += proc.duration_s
+                target_res.files.append(rel_file)
         if proc.timed_out or proc.start_error or proc.exit_code != 0:
-            result.status = ERROR
-            result.reason = proc.start_error or (f"timeout after {timeout_s}s" if proc.timed_out else proc.stderr.strip() or f"libclang worker exited {proc.exit_code}")
+            err_msg = proc.start_error or (f"timeout after {timeout_s}s" if proc.timed_out else proc.stderr.strip() or f"libclang worker exited {proc.exit_code}")
+            for enabled, target_res in ((packed_enabled, packed_res), (state_enabled, state_res)):
+                if enabled:
+                    target_res.status = ERROR
+                    target_res.reason = err_msg
             continue
         try:
             data = json.loads(proc.stdout)
         except ValueError as error:
-            result.status = ERROR
-            result.reason = f"cannot parse libclang output: {error}"
+            err_msg = f"cannot parse libclang output: {error}"
+            for enabled, target_res in ((packed_enabled, packed_res), (state_enabled, state_res)):
+                if enabled:
+                    target_res.status = ERROR
+                    target_res.reason = err_msg
             continue
         if data.get("error"):
-            result.status = ERROR
-            result.reason = f"compilation context is incomplete: {data['error']}"
-            result.issues.append(Issue(file=relative(file, root), rule="clang-diagnostic-error", severity="error", message=data["error"], dimension="environment"))
+            err_reason = f"compilation context is incomplete: {data['error']}"
+            for enabled, target_res in ((packed_enabled, packed_res), (state_enabled, state_res)):
+                if enabled:
+                    target_res.status = ERROR
+                    target_res.reason = err_reason
+                    target_res.issues.append(Issue(file=rel_file, rule="clang-diagnostic-error", severity="error", message=data["error"], dimension="environment"))
             continue
-        for raw_issue in data.get("issues", []):
-            issue = Issue(
-                file=relative(raw_issue["file"], root),
-                line=raw_issue["line"],
-                column=raw_issue["column"],
-                severity=raw_issue["severity"],
-                message=raw_issue["message"],
-                rule=raw_issue["rule"],
-                dimension="correctness",
-            )
-            if not is_context_error(issue) and is_excluded_header_issue(issue, root, exclude_dirs, selected_rel):
-                continue
-            append_issue(result, issue, suppressions, root=root, line_cache=line_cache, severity_overrides=severity_overrides)
+        if packed_enabled:
+            for raw_issue in data.get("packed_issues", []):
+                issue = Issue(
+                    file=relative(raw_issue["file"], root),
+                    line=raw_issue["line"],
+                    column=raw_issue["column"],
+                    severity=raw_issue["severity"],
+                    message=raw_issue["message"],
+                    rule=raw_issue["rule"],
+                    dimension="correctness",
+                )
+                if not is_context_error(issue) and is_excluded_header_issue(issue, root, exclude_dirs, selected_rel):
+                    continue
+                dedup_key = (issue.file, issue.line, issue.column, issue.rule, issue.message)
+                if dedup_key in seen_packed:
+                    continue
+                seen_packed.add(dedup_key)
+                append_issue(packed_res, issue, suppressions, root=root, line_cache=line_cache, severity_overrides=severity_overrides)
+        if state_enabled:
+            for raw_issue in data.get("state_issues", []):
+                raw_metric = raw_issue.get("metric")
+                metric = dict(raw_metric) if isinstance(raw_metric, dict) else None
+                issue = Issue(
+                    file=relative(raw_issue["file"], root),
+                    line=raw_issue["line"],
+                    column=raw_issue["column"],
+                    severity=raw_issue["severity"],
+                    message=raw_issue["message"],
+                    rule=raw_issue["rule"],
+                    dimension="maintainability",
+                    metric=metric,
+                )
+                if not is_context_error(issue) and is_excluded_header_issue(issue, root, exclude_dirs, selected_rel):
+                    continue
+                entity_key = metric.get("entity") if isinstance(metric, dict) else issue.message
+                agg_key = (issue.rule, issue.file, entity_key)
+                val = metric.get("value") if isinstance(metric, dict) and type(metric.get("value")) is int else None
+                bucket = state_by_key.get(agg_key)
+                if bucket is None:
+                    tu_values = {rel_file: val} if val is not None else {}
+                    state_by_key[agg_key] = {"issue": issue, "tu_values": tu_values}
+                    state_order.append(agg_key)
+                else:
+                    if val is not None:
+                        prev_tu_val = bucket["tu_values"].get(rel_file)
+                        if prev_tu_val is None or val > prev_tu_val:
+                            bucket["tu_values"][rel_file] = val
+                        cur_best = bucket["issue"].metric.get("value") if isinstance(bucket["issue"].metric, dict) else None
+                        if cur_best is None or val > cur_best:
+                            bucket["issue"] = issue
 
-    if result.status == PASS and any(issue.severity == "error" for issue in result.issues):
-        result.status = FAIL
-    result.command = [str(dll), "<libclang packed-escape AST>"]
-    return result
+    if state_enabled:
+        for agg_key in state_order:
+            bucket = state_by_key[agg_key]
+            issue = bucket["issue"]
+            if isinstance(issue.metric, dict) and bucket["tu_values"]:
+                issue.metric = {**issue.metric, "tu_values": dict(sorted(bucket["tu_values"].items()))}
+            append_issue(state_res, issue, suppressions, root=root, line_cache=line_cache, severity_overrides=severity_overrides)
+
+    if packed_enabled:
+        if packed_res.status == PASS and any(issue.severity == "error" for issue in packed_res.issues):
+            packed_res.status = FAIL
+        packed_res.command = [str(dll), "<libclang packed-escape AST>"]
+    if state_enabled:
+        if state_res.status == PASS and any(issue.severity == "error" for issue in state_res.issues):
+            state_res.status = FAIL
+        state_res.command = [str(dll), "<libclang state-design AST>"]
+    return packed_res, state_res
+
+
+def run_packed_escape_check(
+    files: Sequence[Path],
+    root: Path,
+    toolchain: Toolchain,
+    config: dict,
+    timeout_s: float,
+    logs: Path,
+    compdb: Path | None,
+    suppressions: Sequence[dict] = (),
+    severity_overrides: Sequence[dict] = (),
+    exclude_directories: Sequence[str] = (),
+    jobs: int = 1,
+    driver_cache: dict | None = None,
+    force_required: bool = False,
+) -> CheckResult:
+    """Run isolated libclang AST packed-member alignment escape analysis on selected C/C++ TUs."""
+    packed_res, _ = run_libclang_ast_checks(
+        files, root, toolchain, config, timeout_s, logs, compdb,
+        suppressions=suppressions, severity_overrides=severity_overrides,
+        exclude_directories=exclude_directories, jobs=jobs, driver_cache=driver_cache,
+        force_required=force_required, run_packed=True, run_state=False,
+    )
+    return packed_res
 
 
 def run_strict_clang_syntax(

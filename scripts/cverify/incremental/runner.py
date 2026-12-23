@@ -1,4 +1,5 @@
 import copy
+import glob
 import hashlib
 import json
 import os
@@ -89,11 +90,16 @@ def prepare_context(args, root, before, after, config, output, renames):
     return databases, configs, digest
 
 
-def expand_headers(names, origin, before, after, databases, configs, toolchain, output, timeout, inputs, jobs=1, driver_cache=None):
+def expand_headers(names, origin, before, after, databases, configs, toolchain, output, timeout, inputs, jobs=1, driver_cache=None, *, in_tree_deps: set[str] | None = None):
     gaps, external = [], set()
     for index, tree in enumerate((before, after)):
         headers = {(tree / name).resolve() for name in names if Path(name).suffix.lower() in HEADER_SUFFIXES and (tree / name).is_file()}
-        units, missing, dependencies = including_units(tree, headers, databases[index], configs[index], toolchain, output / ("baseline" if index == 0 else "current"), timeout, None if headers else names, jobs=jobs, driver_cache=driver_cache)
+        units, missing, dependencies = including_units(
+            tree, headers, databases[index], configs[index], toolchain,
+            output / ("baseline" if index == 0 else "current"), timeout,
+            None if headers else names, jobs=jobs, driver_cache=driver_cache,
+            in_tree_deps=in_tree_deps if index == 1 else None,
+        )
         names.update(units)
         gaps.extend(missing)
         external.update(dependencies)
@@ -198,13 +204,123 @@ def _short_circuit_policy_document(
     }
 
 
-def verify_origin(root, identity, manifest, staged, timeout):
+def _collect_watched_inputs(
+    root: Path,
+    after: Path,
+    scope: set[str],
+    config: dict,
+    digest: dict,
+    sources: list[str],
+    args,
+    targets=(),
+    in_tree_deps: set[str] = frozenset(),
+) -> set[str] | None:
+    """Return repo-relative inputs that affect verification, or None to monitor the full manifest conservatively."""
+    if args.profile == "full":
+        return None
+    if any(spec.get("kind") == "project_rule" for spec in config.get("commands", ())):
+        return None
+    root_resolved = root.resolve()
+    after_resolved = after.resolve()
+    watched: set[str] = set(scope) | set(in_tree_deps)
+
+    def _add_path(raw: str | Path | None) -> None:
+        if not raw:
+            return
+        try:
+            text = str(raw).strip()
+            if not text:
+                return
+            candidates = (
+                [text.replace("{project_root}", str(base)) for base in (root_resolved, after_resolved)]
+                if "{project_root}" in text
+                else [text]
+            )
+            root_prefix = root_resolved.as_posix().rstrip("/") + "/"
+            for item in list(candidates):
+                item_posix = item.replace("\\", "/")
+                if Path(item).is_absolute() and any(ch in item for ch in ("*", "?", "[")) and item_posix.lower().startswith(root_prefix.lower()):
+                    mirrored = str(after_resolved / item_posix[len(root_prefix):])
+                    if mirrored not in candidates:
+                        candidates.append(mirrored)
+            for item in candidates:
+                p = Path(item)
+                has_glob = any(ch in item for ch in ("*", "?", "["))
+                if not p.is_absolute():
+                    norm = re.sub(r"^(?:\./)+", "", p.as_posix())
+                    if has_glob:
+                        for base in (root_resolved, after_resolved):
+                            for hit in base.glob(norm):
+                                resolved = hit.resolve()
+                                if hit.is_file() and resolved.is_relative_to(base):
+                                    watched.add(resolved.relative_to(base).as_posix())
+                    else:
+                        watched.add(norm)
+                    continue
+                if has_glob:
+                    for hit_str in glob.glob(item, recursive=True):
+                        hit = Path(hit_str)
+                        resolved = hit.resolve()
+                        if hit.is_file():
+                            for base in (root_resolved, after_resolved):
+                                if resolved.is_relative_to(base):
+                                    watched.add(resolved.relative_to(base).as_posix())
+                                    break
+                    continue
+                resolved = p.resolve()
+                for base in (root_resolved, after_resolved):
+                    if resolved.is_relative_to(base):
+                        watched.add(resolved.relative_to(base).as_posix())
+                        break
+        except OSError:
+            pass
+
+    for dep in digest:
+        _add_path(dep)
+    for src in sources:
+        _add_path(src)
+    _add_path(getattr(args, "config", None))
+    fmt_cfg = (config.get("format") or {}).get("config")
+    _add_path(fmt_cfg)
+    for pfile in (config.get("policy_guard") or {}).get("protected_files") or ():
+        _add_path(pfile)
+
+    stack_cfgs = [config.get("stack_usage")] + [getattr(t, "stack_usage", None) for t in targets]
+    for scfg in stack_cfgs:
+        if not isinstance(scfg, dict) or not scfg.get("enabled"):
+            continue
+        for f in scfg.get("files") or ():
+            _add_path(f)
+        for pattern in scfg.get("su_globs") or ():
+            _add_path(pattern)
+        cg = scfg.get("callgraph")
+        if isinstance(cg, dict):
+            _add_path(cg.get("file"))
+    return watched
+
+
+def _is_verified_worktree_input(name: str, watched_files: set[str] | None) -> bool:
+    if watched_files is None:
+        return True
+    if name in watched_files:
+        return True
+    path = Path(name)
+    return path.name in POLICY_FILES or _is_build_input(path) or path.suffix.lower() in (SOURCE_SUFFIXES | HEADER_SUFFIXES)
+
+
+def verify_origin(root, identity, manifest, staged, timeout, *, watched_files: set[str] | None = None):
     gaps = []
     current_index = hashlib.sha256(git(root, "ls-files", "--stage", "-z", timeout=timeout)).hexdigest()
     if current_index != identity["index_digest"] or git(root, "rev-parse", "HEAD", timeout=timeout).decode().strip() != identity["current_commit"]:
         gaps.append("repository index or HEAD changed during verification")
-    if not staged and any(file_digest(root / name) != digest for name, digest in manifest.items()):
-        gaps.append("worktree inputs changed after the verification snapshot was captured")
+    if not staged:
+        mutated = [
+            name for name, digest in sorted(manifest.items())
+            if _is_verified_worktree_input(name, watched_files) and file_digest(root / name) != digest
+        ]
+        if mutated:
+            preview = ", ".join(mutated[:3]) + (f" (+{len(mutated) - 3} more)" if len(mutated) > 3 else "")
+            gaps.append(f"worktree inputs changed after the verification snapshot was captured: {preview}")
     return gaps
 
 
@@ -267,11 +383,19 @@ def _baseline_cache_key(args, toolchain, identity, side_names, before, after, da
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _prune_cache(directory: Path, max_entries: int = 64) -> None:
+def _prune_cache(directory: Path, max_entries: int = 24, max_total_bytes: int = 100 * 1024 * 1024) -> None:
     try:
         items = sorted((p for p in directory.glob("*.json") if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True)
-        for stale in items[max_entries:]:
-            stale.unlink(missing_ok=True)
+        total = 0
+        for idx, entry in enumerate(items):
+            try:
+                size = entry.stat().st_size
+            except OSError:
+                size = 0
+            if idx < max_entries and (total + size) <= max_total_bytes:
+                total += size
+                continue
+            entry.unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -323,6 +447,7 @@ def _run_multi_target_incremental(
     all_before_checks: list[dict] = []
     all_after_checks: list[dict] = []
     all_scope: set[str] = set(names)
+    in_tree_deps: set[str] = set()
     covered_sources: set[str] = set()
     selected_headers_before = {renames.get(n, n) for n in names if Path(n).suffix.lower() in HEADER_SUFFIXES and (before / renames.get(n, n)).is_file()}
     selected_headers_after = {n for n in names if Path(n).suffix.lower() in HEADER_SUFFIXES and (after / n).is_file()}
@@ -369,6 +494,7 @@ def _run_multi_target_incremental(
             units, missing, dependencies = including_units(
                 tree, hdr_paths, db_side, cfg_side, toolchain, t_dir / side_label, args.timeout,
                 None if hdr_paths else t_names, jobs=jobs, driver_cache=driver_cache,
+                in_tree_deps=in_tree_deps if side_label == "current" else None,
             )
             t_names.update(units)
             missing_rel: set[str] = set()
@@ -500,7 +626,8 @@ def _run_multi_target_incremental(
         gaps.append("compilation database, response file or external dependency changed during verification")
     if any(file_digest(tree / name) != file_hash for label, tree in (("baseline", before), ("current", after)) for name, file_hash in manifests[label].items()):
         gaps.append("a verification command modified snapshot inputs")
-    gaps.extend(verify_origin(root, identity, manifests["current"], args.git_staged, args.timeout))
+    watched = _collect_watched_inputs(root, after, set(all_scope), config, digest, sources, args, targets=targets, in_tree_deps=in_tree_deps)
+    gaps.extend(verify_origin(root, identity, manifests["current"], args.git_staged, args.timeout, watched_files=watched))
 
     def _build_doc(tree_root, report_file, check_dicts, req_items=()):
         doc = {
@@ -588,7 +715,8 @@ def run_incremental(args, root, toolchain, output, load_config, scan):
         if not args.skip_cppcheck and not getattr(args, "no_misra_c2012", False) and (args.misra_c2012 or config["static"].get("misra_c2012")):
             digest.update(input_digest([misra_rule_texts()]))
         digest.update(input_digest(Path(source) for source in sources))
-        gaps.extend(expand_headers(names, root, before, after, databases, configs, toolchain, output, args.timeout, digest, jobs=jobs, driver_cache=driver_cache))
+        in_tree_deps: set[str] = set()
+        gaps.extend(expand_headers(names, root, before, after, databases, configs, toolchain, output, args.timeout, digest, jobs=jobs, driver_cache=driver_cache, in_tree_deps=in_tree_deps))
         manifests = {"baseline": snapshot_manifest(before), "current": snapshot_manifest(after)}
         changed_list = _coverage_changed_sources(changed_set, names, renames, before, after)
         current_args = copy.copy(args)
@@ -651,7 +779,8 @@ def run_incremental(args, root, toolchain, output, load_config, scan):
             gaps.append("compilation database, response file or external dependency changed during verification")
         if any(file_digest(tree / name) != file_hash for label, tree in (("baseline", before), ("current", after)) for name, file_hash in manifests[label].items()):
             gaps.append("a verification command modified snapshot inputs")
-        gaps.extend(verify_origin(root, identity, manifests["current"], args.git_staged, args.timeout))
+        watched = _collect_watched_inputs(root, after, set(names), config, digest, sources, args, in_tree_deps=in_tree_deps)
+        gaps.extend(verify_origin(root, identity, manifests["current"], args.git_staged, args.timeout, watched_files=watched))
 
         if cache_path is not None and not baseline_cached and not gaps and baseline["summary"]["complete"]:
             try:

@@ -15,7 +15,7 @@ Dimensions are `correctness`, `style`, `readability`, `maintainability`, `suffic
 
 Blocking readability and Lizard metric violations have issue `severity: error` and check status `FAIL` (exit 1). This is distinct from check status `ERROR`, which means execution/configuration failed. Advisory native checks and explicit Lizard `report_only` policies keep warning diagnostics. Compact findings include each issue's severity so errors are not hidden behind a generic warning or an error-only filter.
 
-Clang-tidy issues retain `notes[]` with message and source coordinates. Incremental function-size comparisons depend on these numeric notes, not only the identical headline diagnostic.
+Clang-tidy issues retain `notes[]` with message and source coordinates. Incremental function-size comparisons depend on these numeric notes, not only the identical headline diagnostic. Built-in `state-design` issues carry an optional structured `metric` object (`{"entity": str, "value": int, "threshold": int, "tu_values"?: {tu: int}}`) for deterministic per-entity and per-TU incremental worsening detection; omitted when `null` (including in `metrics.suppressed`).
 
 ## Summary semantics
 
@@ -25,7 +25,7 @@ Any executed `FAIL` makes the summary `FAIL`. Otherwise any `ERROR` makes it `ER
 
 ## Compact mode
 
-Compact JSON contains the summary and at most five relevant findings by default (configurable via `--limit N`, or all findings via `--actionable` / `--limit 0`), five incomplete checks and three gap summaries. Messages are bounded to 240 characters. Omitted zero/empty optional fields (such as zero `warnings`, `gaps`, `skipped`, `suppressed`, empty `required_failures`, or redundant default classification `reason`s) are dropped to minimize tokens. When diagnostics are truncated, `issues_omitted` is paired with `omitted_by_rule` (top rule counts across omitted findings). Optional SKIP reasons collapse to a count; required incompleteness remains visible. `unattributed` findings include `matched_baseline` coordinates when a moved/changed baseline diagnostic matched, and clean passing runs omit `report`.
+Compact JSON contains the summary and at most five relevant findings by default (configurable via `--limit N`, or all findings via `--actionable` / `--limit 0`), five incomplete checks and three gap summaries. Messages are bounded to 240 characters, and `readability-function-size` variable-limit findings include an optional `hint` guiding toward cohesive structs, lookup tables, or explicit FSM phases. Omitted zero/empty optional fields (such as zero `warnings`, `gaps`, `skipped`, `suppressed`, empty `required_failures`, or redundant default classification `reason`s) are dropped to minimize tokens. When diagnostics are truncated, `issues_omitted` is paired with `omitted_by_rule` (top rule counts across omitted findings). Optional SKIP reasons collapse to a count; required incompleteness remains visible. `unattributed` findings include `matched_baseline` coordinates when a moved/changed baseline diagnostic matched, and clean passing runs omit `report`.
 
 Compact `checks` is an integer count; detailed `checks` is an array. Do not iterate compact `checks` or infer the report shape from a failing status. Request `--detail` when a consumer needs per-check records. Prefer `--format text` in AI terminal sessions for even lower token usage.
 
@@ -45,6 +45,10 @@ Consumers of detailed reports should choose `document.get("gate", document["summ
 - `3`: a required check was not executed, or incremental execution/attribution evidence is incomplete.
 
 Do not infer runtime/hardware success from static analysis or a host build. Do not infer business correctness from coverage or from an empty issue list.
+
+## Default temp artifact retention
+
+`openembeddlint --prune-temp` removes finished owned OpenEmbeddLint `c-verify-*` directories from the system temp directory (verified by `.oel-run.json` ownership/PID liveness or a valid legacy OpenEmbeddLint `report.json` pointing to itself). Automatic retention on default temp runs (when `--output-dir` is omitted) keeps at most 5 recent completed runs within 24 hours and 100 MiB total (configurable via `OPENEMBEDDLINT_TEMP_KEEP` and `OPENEMBEDDLINT_TEMP_MAX_MB`), while always preserving the current run's own `report.json` so `report_path` remains readable (if the current run alone exceeds the byte cap, all prior finished owned temp directories are pruned). Clean non-`--detail` default temp runs drop redundant `logs/`, `targets/`, `baseline/`, and `current/` subdirectories before writing `report.json` and clear removed path references; `ERROR` and `INCOMPLETE` runs preserve full diagnostic evidence.
 
 ## Native and project rules
 

@@ -50,6 +50,23 @@
         "warning_flags": {"type": "array", "items": {"type": "string", "pattern": "^-W"}}
       }
     },
+    "state_design": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "required": {"type": "boolean"},
+        "policy": {"enum": ["report_only", "blocking"]},
+        "max_external_mutable_globals": {"type": "integer", "minimum": 0},
+        "max_struct_fields": {"type": "integer", "minimum": 1},
+        "max_struct_bools": {"type": "integer", "minimum": 0},
+        "max_file_statics": {"type": "integer", "minimum": 0},
+        "max_file_static_bools": {"type": "integer", "minimum": 0},
+        "exempt_packed_structs": {"type": "boolean"},
+        "exempt_section_globals": {"type": "boolean"},
+        "exempt_symbol_prefixes": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      }
+    },
     "stack_usage": {"$ref": "#/definitions/stack_usage"},
     "targets": {
       "type": "array",

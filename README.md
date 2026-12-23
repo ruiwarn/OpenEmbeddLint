@@ -9,7 +9,8 @@ through one CLI. Developers, CI and AI coding agents share the same engine.
 ## Features
 
 - Preserves real compilation database context: targets, ABI, macros, includes and response files.
-- Compares full baseline/current scans to distinguish new, worsened and unchanged findings.
+- Compares full baseline/current scans to distinguish new, worsened and unchanged findings (two-pass attribution prevents shifted unchanged lines from cascading into false unattributed noise).
+- Enforces embedded state-design anti-bloat governance via shared libclang AST checks (`oel-external-mutable-global`, `oel-struct-field-count`, `oel-struct-bool-count`, `oel-file-static-count`, `oel-file-static-bool-count`) plus tightened local-variable limits (`10`), guiding AI and developers toward explicit FSMs, cohesive sub-structs, and table-driven design.
 - Separates findings, execution errors, skipped checks and missing evidence.
 - Supports project-declared host builds/tests, ASan/UBSan, LLVM coverage and explicit fuzzing.
 - Uses private platform tools; missing analyzers never silently fall back to PATH.
@@ -24,7 +25,7 @@ Requires Python 3.10+. Incremental gates also require Git. Install
 [pipx](https://pipx.pypa.io/stable/how-to/install-pipx.html), then:
 
 ```sh
-pipx install https://github.com/ruiwarn/OpenEmbeddLint/releases/download/v3.4.0/openembeddlint-3.4.0-py3-none-any.whl
+pipx install https://github.com/ruiwarn/OpenEmbeddLint/releases/download/v3.5.0/openembeddlint-3.5.0-py3-none-any.whl
 pipx ensurepath
 openembeddlint --version
 openembeddlint-tools install

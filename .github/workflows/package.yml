@@ -39,15 +39,17 @@ jobs:
           import tempfile
           import unittest
           import openembeddlint
-          from openembeddlint.scripts.cverify import compiler, policy, stack, targets  # noqa: F401
+          from openembeddlint.scripts.cverify import compiler, policy, stack, state_design, targets  # noqa: F401
           root = Path(openembeddlint.__file__).parent
-          for name in ("config.schema.json", "defaults/.clang-tidy", "tools/manifest.json", "tests/fixtures/basic/.clang-format", "tests/test_embedded_v340.py"):
+          for name in ("config.schema.json", "defaults/.clang-tidy", "tools/manifest.json", "tests/fixtures/basic/.clang-format", "tests/test_embedded_v340.py", "tests/test_state_design.py"):
               assert (root / name).is_file(), name
           assert not (root / "defaults/misra-c2012-rule-texts.txt").exists()
           subprocess.run([sys.executable, str(root / "tools/python/lizard-1.25.0/lizard.py"), str(root / "tests/fixtures/basic/good.c")], check=True)
           suite = unittest.defaultTestLoader.discover(str(root / "tests"), pattern="test_installation.py")
           result = unittest.TextTestRunner(verbosity=2).run(suite)
-          assert result.wasSuccessful() and result.testsRun > 0
+          assert result.wasSuccessful()
+          from openembeddlint.scripts.cverify.state_design import STATE_DESIGN_RULES
+          assert len(STATE_DESIGN_RULES) == 5 and result.testsRun > 0
           with tempfile.TemporaryDirectory() as directory:
               environment = dict(os.environ, OPENEMBEDDLINT_TOOLS_DIR=directory)
               result = subprocess.run(["openembeddlint", "--doctor", "--detail"], cwd=directory, env=environment, capture_output=True, text=True, check=False)

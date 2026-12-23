@@ -117,7 +117,7 @@ def dependency_arguments(arguments):
     return filtered
 
 
-def including_units(root, headers, database, config, toolchain, output, timeout, units=None, jobs=1, driver_cache=None):
+def including_units(root, headers, database, config, toolchain, output, timeout, units=None, jobs=1, driver_cache=None, *, in_tree_deps: set[str] | None = None):
     selected, covered, gaps, queries, external = set(), set(), [], {} if driver_cache is None else driver_cache, set()
     entries = compilation_entries(database)
     environment = toolchain.environment()
@@ -155,7 +155,12 @@ def including_units(root, headers, database, config, toolchain, output, timeout,
             continue
         names = shlex.split(process.stdout.split(":", 1)[1].replace("\\\n", " ").replace("\\\r\n", " "))
         dependencies = {(entry_dir / name.replace("$$", "$")).resolve() for name in names}
-        external.update(path for path in dependencies if not path.is_relative_to(root))
+        for path in dependencies:
+            if path.is_relative_to(resolved_root):
+                if in_tree_deps is not None:
+                    in_tree_deps.add(path.relative_to(resolved_root).as_posix())
+            else:
+                external.add(path)
         matches = dependencies & headers
         if matches:
             selected.add(source_rel)

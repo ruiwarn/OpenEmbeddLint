@@ -40,6 +40,19 @@
     "mode": "auto",
     "packed_escape": true
   },
+  "state_design": {
+    "enabled": true,
+    "required": false,
+    "policy": "blocking",
+    "max_external_mutable_globals": 0,
+    "max_struct_fields": 12,
+    "max_struct_bools": 3,
+    "max_file_statics": 6,
+    "max_file_static_bools": 2,
+    "exempt_packed_structs": true,
+    "exempt_section_globals": true,
+    "exempt_symbol_prefixes": []
+  },
   "stack_usage": {
     "enabled": false,
     "required": true,

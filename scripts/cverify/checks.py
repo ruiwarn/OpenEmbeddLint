@@ -141,8 +141,11 @@ def append_issue(
         reason = suppression.get("reason", "")
         if not reason or not _entry_matches(suppression, issue, root, cache, rule_aliases):
             continue
+        issue_dict = issue.__dict__.copy()
+        if issue_dict.get("metric") is None:
+            issue_dict.pop("metric", None)
         result.metrics.setdefault("suppressed", []).append({
-            "issue": issue.__dict__.copy(),
+            "issue": issue_dict,
             "reason": reason,
             "needs_manual_confirmation": suppression.get("needs_manual_confirmation", False),
         })

@@ -142,7 +142,8 @@ def capture(root, baseline, staged, destination, extra_files=(), timeout=180):
                 raise ValueError("unsupported worktree entry: " + name)
             copied_digest = copy_and_digest(source, target)
             if file_digest(source) != copied_digest:
-                raise ValueError("worktree changed while creating the verification snapshot")
+                if Path(name).name in POLICY_FILES or Path(name).suffix.lower() in {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".cmake", ".mk", ".ld", ".lds", ".sct", ".icf", ".rsp", ".json"}:
+                    raise ValueError(f"worktree changed while creating the verification snapshot: {name}")
     if git(repo, "ls-files", "--stage", "-z", timeout=timeout) != index_before:
         raise ValueError("index changed while creating the verification snapshot")
     if git(repo, "rev-parse", "HEAD", timeout=timeout).decode().strip() != head_sha:
